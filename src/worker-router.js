@@ -748,6 +748,79 @@ function dimaStreams(slug, season, episode) {
   }];
 }
 
+// Independent Dima shelf: no Stardima metadata, episode IDs or network calls.
+// Use the stored source directory as identity, not the array index (rebuilds reorder it).
+function dimaKey(s) { return 'dimatoon-' + s.parts[0].f; }
+function dimaEntries() {
+  return ((INDEX.dima && INDEX.dima.series) || []).filter((s) =>
+    s.n && s.parts && s.parts.length && s.parts[0].f);
+}
+function dimaFind(id) { return dimaEntries().find((s) => dimaKey(s) === id); }
+function dimaVideos(s) {
+  const videos = [];
+  for (const p of s.parts) for (const n of p.e || []) {
+    if (!Number.isInteger(p.p) || p.p < 1 || !Number.isInteger(n) || n < 1) continue;
+    videos.push({ id: `${dimaKey(s)}:${p.p}:${n}`, title: 'الحلقة ' + n,
+      season: p.p, episode: n });
+  }
+  return videos.sort((a, b) => a.season - b.season || a.episode - b.episode);
+}
+// Resolve artwork only from embedded data; never request Stardima for a poster.
+let _dimaArtwork;
+function dimaArtwork(s) {
+  if (!_dimaArtwork) {
+    _dimaArtwork = new Map();
+    const D = INDEX.dima || {};
+    const items = ((INDEX.series || {}).items) || [];
+    const safePoster = (p) => {
+      const u = decodePoster(p);
+      // Source-relative images would fail along with Stardima during an outage.
+      return /^https:\/\//.test(u) && !u.startsWith(BASE + '/') ? u : undefined;
+    };
+    for (const entry of dimaEntries()) {
+      const i = (D.series || []).indexOf(entry);
+      const slugs = Object.keys(D.map || {}).filter((k) => D.map[k] === i);
+      let poster;
+      for (const slug of slugs) {
+        const item = items.find((x) => x[0] === slug);
+        poster = artOf(rOf('stardima:' + slug)) || (item && safePoster(item[2]));
+        if (poster) break;
+      }
+      if (!poster) {
+        const matches = items.filter((x) => normTitle(x[1]) === normTitle(entry.n));
+        for (const item of matches) {
+          poster = artOf(rOf('stardima:' + item[0])) || safePoster(item[2]);
+          if (poster) break;
+        }
+      }
+      if (!poster) {
+        const jc = ((INDEX.jcartoon || {}).series || []).find((x) => normTitle(x.title) === normTitle(entry.n));
+        if (jc && /^https:\/\//.test(jc.poster || '')) poster = jc.poster;
+      }
+      _dimaArtwork.set(dimaKey(entry), poster);
+    }
+  }
+  return _dimaArtwork.get(dimaKey(s));
+}
+function dimaCard(s, origin) {
+  return { id: dimaKey(s), type: 'series', name: s.n,
+    poster: dimaArtwork(s) || `${origin}/logo.svg`, posterShape: 'poster',
+    description: 'مصدر بديل: ديما تون — روابط مباشرة من فهرس محفوظ، توفر الفيديو غير مضمون.' };
+}
+function dimaIndependentStreams(s, season, episode) {
+  // Exact part+episode only. Never silently substitute a different season.
+  const p = s.parts.find((p) => p.p === season && (p.e || []).includes(episode));
+  if (!p) return [];
+  const file = (p.x && p.x[episode]) || `${p.f}-${episode}.mp4`;
+  let u;
+  try {
+    u = new URL(p.b + file);
+    if (u.protocol !== 'https:') return [];
+  } catch (e) { return []; }
+  return [{ name: 'ديما تون · مباشر', title: `${s.n} — الجزء ${season} الحلقة ${episode}`,
+    url: u.href, behaviorHints: { notWebReady: true, bingeGroup: dimaKey(s) } }];
+}
+
 // ---- manifest -------------------------------------------------------------
 // Filtering/sorting shared by the plain catalogues: 'جودة' (quality floor) and
 // 'ترتيب' (newest / best quality / highest rating) as Nuvio extras.
@@ -880,7 +953,7 @@ async function buildManifest(url) {
     logo: `${url.origin}/logo.svg`,
     background: `${url.origin}/background.svg`,
     resources: ['catalog', 'meta', 'stream'], types: ['series', 'movie'],
-    idPrefixes: ['tt', 'tmdb:', 'stardima:', 'jcseries-', 'jcartoon-', 'jcartoon:'], catalogs: [...series, ...movies],
+    idPrefixes: ['dimatoon-', 'tt', 'tmdb:', 'stardima:', 'jcseries-', 'jcartoon-', 'jcartoon:'], catalogs: [...series, { id: 'dimatoon', type: 'series', name: '📺 ديما تون — مصدر بديل', extra: searchExtra }, ...movies],
     behaviorHints: { configurableFor: false, configurationRequired: false },
   };
 }
@@ -1166,6 +1239,15 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       }
     }
     if (type !== 'series' && type !== 'movie') return notFound();
+
+    if (id === 'dimatoon') {
+      if (type !== 'series') return notFound();
+      const q = normTitle(extras.search || '');
+      const skip = Math.max(0, Number.parseInt(extras.skip, 10) || 0);
+      const entries = dimaEntries().filter((s) => !q || normTitle(s.n).includes(q))
+        .sort((a, b) => byTitleAr(a.n, b.n));
+      return json({ metas: entries.slice(skip, skip + 100).map((s) => dimaCard(s, url.origin)) });
+    }
 
     if (extras.search) {
       const q = extras.search.trim();
@@ -1464,6 +1546,12 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     // A linked work can be asked for by IMDb or TMDB — translate it to our own key.
     const metaIdArg = externalKeyArg(requestedMetaId, type);
     if (metaIdArg == null) return notFound();
+    if (metaIdArg.startsWith('dimatoon-')) {
+      if (type !== 'series') return notFound();
+      const s = dimaFind(metaIdArg.split(':')[0]);
+      if (!s) return notFound();
+      return json({ meta: { ...dimaCard(s, url.origin), videos: dimaVideos(s) } });
+    }
     const jcm = jcResolve(metaIdArg);
     if (jcm) {
       if (jcm.kind === 'series') {
@@ -1594,6 +1682,12 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         if (!hit || !hit.epId) return json({ streams: [] });
         streamId = 'stardima:' + hit.slug + ':' + hit.epId;
       }
+    }
+    if (streamId.startsWith('dimatoon-')) {
+      if (type !== 'series') return notFound();
+      const match = /^(dimatoon-[^:]+):(\d+):(\d+)$/.exec(streamId);
+      const s = match && dimaFind(match[1]);
+      return json({ streams: s ? dimaIndependentStreams(s, Number(match[2]), Number(match[3])) : [] });
     }
     const jcs = jcResolve(streamId);
     if (jcs) {
