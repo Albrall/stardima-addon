@@ -186,6 +186,11 @@ test('Dima standalone shelf works with all upstream requests offline', async () 
   try {
     const first = await request('/catalog/series/dimatoon.json');
     assert.equal(first.metas.length, 100);
+    assert.ok(first.metas.every(m => /^https:\/\//.test(m.poster)), 'Every Dima card has an HTTPS poster or local fallback');
+    const digimon = first.metas.find(m => m.id === 'dimatoon-digimon-adventure-part-1');
+    assert.ok(digimon.poster.startsWith('https://image.tmdb.org/'), 'Known series uses its actual cached artwork');
+    const digimonMeta = await request(`/meta/series/${digimon.id}.json`);
+    assert.equal(digimonMeta.meta.poster, digimon.poster, 'Detail and catalog artwork agree');
     const second = await request('/catalog/series/dimatoon/skip=100.json');
     assert.equal(second.metas.length, dima.series.length - 100);
     assert.equal(new Set([...first.metas, ...second.metas].map(x => x.id)).size, dima.series.length);

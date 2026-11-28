@@ -765,8 +765,46 @@ function dimaVideos(s) {
   }
   return videos.sort((a, b) => a.season - b.season || a.episode - b.episode);
 }
-function dimaCard(s) {
+// Resolve artwork only from embedded data; never request Stardima for a poster.
+let _dimaArtwork;
+function dimaArtwork(s) {
+  if (!_dimaArtwork) {
+    _dimaArtwork = new Map();
+    const D = INDEX.dima || {};
+    const items = ((INDEX.series || {}).items) || [];
+    const safePoster = (p) => {
+      const u = decodePoster(p);
+      // Source-relative images would fail along with Stardima during an outage.
+      return /^https:\/\//.test(u) && !u.startsWith(BASE + '/') ? u : undefined;
+    };
+    for (const entry of dimaEntries()) {
+      const i = (D.series || []).indexOf(entry);
+      const slugs = Object.keys(D.map || {}).filter((k) => D.map[k] === i);
+      let poster;
+      for (const slug of slugs) {
+        const item = items.find((x) => x[0] === slug);
+        poster = artOf(rOf('stardima:' + slug)) || (item && safePoster(item[2]));
+        if (poster) break;
+      }
+      if (!poster) {
+        const matches = items.filter((x) => normTitle(x[1]) === normTitle(entry.n));
+        for (const item of matches) {
+          poster = artOf(rOf('stardima:' + item[0])) || safePoster(item[2]);
+          if (poster) break;
+        }
+      }
+      if (!poster) {
+        const jc = ((INDEX.jcartoon || {}).series || []).find((x) => normTitle(x.title) === normTitle(entry.n));
+        if (jc && /^https:\/\//.test(jc.poster || '')) poster = jc.poster;
+      }
+      _dimaArtwork.set(dimaKey(entry), poster);
+    }
+  }
+  return _dimaArtwork.get(dimaKey(s));
+}
+function dimaCard(s, origin) {
   return { id: dimaKey(s), type: 'series', name: s.n,
+    poster: dimaArtwork(s) || `${origin}/logo.svg`, posterShape: 'poster',
     description: 'مصدر بديل: ديما تون — روابط مباشرة من فهرس محفوظ، توفر الفيديو غير مضمون.' };
 }
 function dimaIndependentStreams(s, season, episode) {
@@ -1208,7 +1246,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       const skip = Math.max(0, Number.parseInt(extras.skip, 10) || 0);
       const entries = dimaEntries().filter((s) => !q || normTitle(s.n).includes(q))
         .sort((a, b) => byTitleAr(a.n, b.n));
-      return json({ metas: entries.slice(skip, skip + 100).map(dimaCard) });
+      return json({ metas: entries.slice(skip, skip + 100).map((s) => dimaCard(s, url.origin)) });
     }
 
     if (extras.search) {
@@ -1512,7 +1550,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       if (type !== 'series') return notFound();
       const s = dimaFind(metaIdArg.split(':')[0]);
       if (!s) return notFound();
-      return json({ meta: { ...dimaCard(s), videos: dimaVideos(s) } });
+      return json({ meta: { ...dimaCard(s, url.origin), videos: dimaVideos(s) } });
     }
     const jcm = jcResolve(metaIdArg);
     if (jcm) {
