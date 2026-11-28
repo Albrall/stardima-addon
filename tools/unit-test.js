@@ -171,3 +171,43 @@ test('Catalog Pagination, Skip Support, and Cartoon Network Shelf', async () => 
   assert.equal(p5Data.metas.length, 100, 'skip=500 page must have 100 items');
   assert.ok(p5Data.metas.some(m => m.name.includes('أولاد الجيران')), 'skip=500 page must contain أولاد الجيران');
 });
+
+test('Dima standalone shelf works with all upstream requests offline', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const dima = require('../src/dima.json');
+  const originalFetch = globalThis.fetch;
+  let networkCalls = 0;
+  globalThis.fetch = async () => { networkCalls++; throw new Error('offline'); };
+  const request = async (route) => {
+    const response = await worker.fetch(new Request('https://addon.example' + route), {}, { waitUntil() {} });
+    assert.equal(response.status, 200, route);
+    return response.json();
+  };
+  try {
+    const first = await request('/catalog/series/dimatoon.json');
+    assert.equal(first.metas.length, 100);
+    const second = await request('/catalog/series/dimatoon/skip=100.json');
+    assert.equal(second.metas.length, dima.series.length - 100);
+    assert.equal(new Set([...first.metas, ...second.metas].map(x => x.id)).size, dima.series.length);
+    const source = dima.series.find(s => s.parts.some(p => p.p > 1));
+    const id = 'dimatoon-' + source.parts[0].f;
+    const { meta } = await request(`/meta/series/${id}.json`);
+    assert.equal(meta.name, source.n);
+    assert.equal(meta.videos.length, source.parts.reduce((n, p) => n + p.e.length, 0));
+    const episode = meta.videos.find(v => v.season > 1);
+    const part = source.parts.find(p => p.p === episode.season);
+    const expected = part.b + ((part.x && part.x[episode.episode]) || `${part.f}-${episode.episode}.mp4`);
+    const { streams } = await request(`/stream/series/${episode.id}.json`);
+    assert.equal(streams[0].url, expected);
+    assert.ok(!streams[0].name.includes('يعمل'), 'Do not claim untested playback works');
+    assert.deepEqual((await request(`/stream/series/${id}:999:1.json`)).streams, []);
+    assert.deepEqual((await request(`/stream/series/${id}:1:99999.json`)).streams, []);
+    assert.deepEqual((await request(`/stream/series/${id}.json`)).streams, []);
+    assert.deepEqual((await request('/catalog/series/dimatoon/skip=99999.json')).metas, []);
+    const results = await request('/catalog/series/dimatoon/search=' + encodeURIComponent(source.n) + '.json');
+    assert.ok(results.metas.some(x => x.id === id));
+    const wrongType = await worker.fetch(new Request(`https://addon.example/meta/movie/${id}.json`), {}, {});
+    assert.equal(wrongType.status, 404);
+    assert.equal(networkCalls, 0, 'Independent routes must never contact Stardima or other upstreams');
+  } finally { globalThis.fetch = originalFetch; }
+});
