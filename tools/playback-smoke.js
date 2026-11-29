@@ -21,14 +21,20 @@ async function check(id, source) {
   const row = { id, source, ok: false };
   report.samples.push(row);
   try {
-    const { data } = await get('/meta/series/' + encodeURIComponent(id) + '.json');
-    const videos = data.meta?.videos || [];
+    let videos = [];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      row.metadataAttempts = attempt + 1;
+      const { data } = await get('/meta/series/' + encodeURIComponent(id) + '.json');
+      videos = data.meta?.videos || [];
+      if (videos.length >= 2) break;
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 1000));
+    }
     if (videos.length < 2) throw new Error('No pair of episodes to test');
     const first = videos[0], second = videos[1];
     const a = await get('/stream/series/' + encodeURIComponent(first.id) + '.json');
     const b = await get('/stream/series/' + encodeURIComponent(first.id) + '.json');
     row.coldStreamMs = a.ms; row.warmStreamMs = b.ms;
-    const streams = b.data.streams?.filter(s => s.url) || [];
+    const streams = b.data.streams?.filter(s => s.url && (source !== 'primary' || !/ديما تون|jcartoon/i.test(s.name || ''))) || [];
     if (!streams.length) throw new Error('No playable stream rows');
     let tested = null;
     for (const s of streams.slice(0, 3)) {

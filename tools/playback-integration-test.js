@@ -77,7 +77,7 @@ test('Hyperwatching discovery is concurrent, stable and skips pending uploads', 
   assert.deepEqual(Array.from(result.servers, s => s.name), ['server-0', 'server-1', 'server-2', 'server-3']);
 });
 
-function routerFixture({ status = 'ok' } = {}) {
+function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false } = {}) {
   let metaCalls = 0, active = 0, peak = 0;
   const family = { sec: 'series', members: [{ slug: 'show', label: 'مدبلج' }, { slug: 'copy', label: 'نسخة أخرى' }] };
   const index = {
@@ -88,6 +88,7 @@ function routerFixture({ status = 'ok' } = {}) {
     } } },
     dima: { series: [{ n: 'مسلسل الاختبار', parts: [{ p: 1, f: 'test', b: 'https://media.example/', e: [1, 2] }] }], map: { show: 0 }, playbackMap: { show: 0 } },
   };
+  if (noFamily) index.families = {};
   const context = vm.createContext({
     module: { exports: {} }, Date, URL, Request, Response, Headers, AbortSignal, AbortController,
     structuredClone, setTimeout, clearTimeout, TextEncoder, TextDecoder, btoa, atob, console,
@@ -95,6 +96,7 @@ function routerFixture({ status = 'ok' } = {}) {
       if (name === './lib/async-tools') return asyncTools;
       if (name === './lib/stardima') return { ...stardima, BASE: 'https://source.example', getSeriesMeta: async slug => {
         metaCalls++; await delay(5);
+        if (emptyFirst && metaCalls === 1) return { name: 'مسلسل الاختبار', videos: [] };
         return { name: 'مسلسل الاختبار', type: 'series', videos: [1, 2].map(n => ({
           id: 'series:' + slug + ':' + (100 + n), episodeId: String(100 + n), season: 1, episode: n,
         })) };
@@ -177,4 +179,14 @@ test('Range proxy forwards seeking headers and preserves partial-content respons
     assert.equal(response.headers.get('content-range'), 'bytes 1024-2047/10000');
     assert.equal((await response.arrayBuffer()).byteLength, 1024);
   } finally { globalThis.fetch = original; }
+});
+
+
+test('Empty transient metadata is retried instead of being cached on the detail route', async () => {
+  const { request, stats } = routerFixture({ emptyFirst: true, noFamily: true });
+  const first = await request('/meta/series/stardima:show.json');
+  assert.equal(first.meta.videos.length, 0);
+  const retry = await request('/meta/series/stardima:show.json');
+  assert.equal(retry.meta.videos.length, 2);
+  assert.equal(stats().metaCalls, 2);
 });

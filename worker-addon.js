@@ -1713,7 +1713,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       }).filter(Boolean);
       out = { meta };
     }
-    _cache.set(ck, { t: Date.now(), v: out });
+    // Empty transient metadata must not poison the detail screen for 30 minutes.
+    if (type === 'movie' || out.meta.videos?.length) _cache.set(ck, { t: Date.now(), v: out });
     return json(out);
   }
 
