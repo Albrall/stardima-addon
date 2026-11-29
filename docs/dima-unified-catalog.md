@@ -2,7 +2,8 @@
 
 ## Scope and counts
 
-The complete public REST scan of **dima-toon.com** on 2026-11-28 found:
+The complete public REST scan of **dima-toon.com** (exact runner timestamp in
+`docs/dima-census.json`) found:
 
 | Unit | Count |
 |---|---:|
@@ -69,3 +70,28 @@ search, duplicate suppression, invalid episode rejection and parser exclusions,
 as well as the existing playback reliability tests. Build and syntax checks pass.
 Live validation details are recorded in the PR/workflow; bytes, Range seeking and
 next-source hints are technical samples, not full decoding/TV autoplay guarantees.
+
+## Final live evidence
+
+Workflow [46311337963](https://github.com/Albrall/stardima-addon/actions/runs/46311337963)
+passed at commit `555138c`: build, 26 tests, syntax, isolated Worker deployment,
+and **all five** media/Range/next-source samples. Primary cloud media bytes also
+passed. The isolated Worker's `/health` returned `ok: true`, version `3.12.0`.
+
+| Sample | Episodes in metadata | Cold/warm stream API (ms) | Bytes / Range / next-source hints |
+|---|---:|---:|---|
+| Dima Digimon (legacy ID) | 155 | 31 / 13 | pass |
+| Dima Football (legacy ID) | 174 | 28 / 15 | pass |
+| Dima Captain Tsubasa (`dimanative-22`) | 52 | 27 / 40 | pass |
+| Dima Ninja Turtles part 2 (`dimanative-196`) | 26 | 26 / 48 | pass |
+| Stardima Football (`video-98`) | 225 | 1614 / 14 | pass |
+
+A direct request to the deployed **general catalog search**, not the Dima shelf,
+for كابتن تسوباسا returned both `tt7784442` (Stardima's 2018 entry) and
+`dimanative-22`. Keeping these separate is intentional: an identical title is
+not proof that the source is the 2018 edition. The result includes Dima's source
+poster and source-specific description.
+
+These samples do not test every one of the 6,948 extracted episode links, decode
+whole episodes, or exercise TV remote controls/autoplay. Production is unchanged
+until this change is merged and its production deployment succeeds.
