@@ -378,3 +378,12 @@ test('Dima presentation fixes names without changing episode identity or backup 
     assert.equal(audit.playbackMap['695c02df309a5'], undefined, 'Artwork alias must not approve playback of a remake');
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test('Primary client uses the canonical source and rejects blank HTTP-200 metadata', async () => {
+  assert.equal(stardima.BASE, 'https://stardima-s7.stardima.com.im');
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<html><body>temporarily unavailable</body></html>');
+  try {
+    await assert.rejects(stardima.getSeriesMeta('test'), /invalid source metadata page/);
+  } finally { globalThis.fetch = original; }
+});

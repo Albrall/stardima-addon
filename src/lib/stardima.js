@@ -3,7 +3,7 @@ const { mapLimit } = require('./async-tools');
 // and episode stream-link lookup. All endpoints reverse-engineered from the
 // site's own frontend (Laravel + Inertia).
 
-const BASE = process.env.STARDIMA_BASE || 'https://stardima-s7.cartoon.com.im';
+const BASE = process.env.STARDIMA_BASE || 'https://stardima-s7.stardima.com.im';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 // Full browser-like header sets. Cloudflare/front-ends often 403 requests from
@@ -324,6 +324,9 @@ async function searchCatalog(query) {
 // player page -> season ids -> /series/season/{id} -> episodes
 async function getSeriesMeta(slug, { signal } = {}) {
   const showHtml = await getHtml('/tvshow/' + slug, undefined, signal);
+  if (!metaContent(showHtml, 'og:title') && !/<title[^>]*>[^<]+<\/title>/i.test(showHtml)) {
+    throw new Error('invalid source metadata page');
+  }
   const title = metaContent(showHtml, 'og:title') || decodeEntities((showHtml.match(/<title>([^<]*)<\/title>/) || [])[1] || '') || slug;
   const description = metaContent(showHtml, 'og:description') || metaContent(showHtml, 'description') || '';
   let poster = metaContent(showHtml, 'og:image');

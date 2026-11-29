@@ -2005,6 +2005,7 @@ const ALLOWED_TARGET_DOMAINS = [
   'stardima.com',
   'stardima.net',
   'cartoon.com.im',
+  'stardima.com.im',
   'hyperwatching.com',
   'strema.top',
   'savefiles.org',
