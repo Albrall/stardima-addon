@@ -2148,7 +2148,7 @@ function isPermittedHost(targetUrlOrHostname) {
     try {
       const target = decodeURIComponent(path.slice(9));
       if (!/^https?:\/\//.test(target)) return new Response('bad', { status: 400, headers: CORS_HEADERS });
-      if (!isPermittedHost(target)) return new Response('forbidden target domain', { status: 403, headers: CORS_HEADERS });
+      if (!isPermittedHost(target) || !isPermittedHost(unwrapEmbed(target))) return new Response('forbidden target domain', { status: 403, headers: CORS_HEADERS });
       const out = await resolveHost(target);
       return json({ url: target, ...out });
     } catch (e) {

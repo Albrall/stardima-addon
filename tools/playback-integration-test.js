@@ -217,4 +217,6 @@ test('Permitted wrappers cannot resolve arbitrary inner domains', async () => {
   const token = Buffer.from(wrapper).toString('base64url');
   const response = await worker.fetch(new Request('https://addon.example/proxy/embed?u=' + token), {}, {});
   assert.equal(response.status, 403);
+  const resolveResponse = await worker.fetch(new Request('https://addon.example/resolve/' + encodeURIComponent(wrapper)), {}, {});
+  assert.equal(resolveResponse.status, 403);
 });
