@@ -31,7 +31,7 @@ function createLibrary(terms, episodes, built) {
     if (url) direct++; else mediaMissing.push(e.id);
     const n = episodeNumber(e.title?.rendered);
     if (!n) numberMissing.push(e.id);
-    const record = { id: e.id, n, title: text(e.title?.rendered), media: !!url, image: e.featured_media || 0 };
+    const record = { id: e.id, n, title: text(e.title?.rendered), media: !!url, url, image: e.featured_media || 0 };
     episodeById.set(e.id, record);
     let assigned = false;
     for (const term of e.cartoon || []) if (groups.has(term)) { groups.get(term).push(record); assigned = true; }
@@ -48,7 +48,7 @@ function createLibrary(terms, episodes, built) {
     if (conflicting.length) duplicates.push({ term: term.id, episodes: conflicting.map(e => e.id) });
     works.push({ id: term.id, name: text(term.name), count: records.length, declaredCount: term.count,
       // compact [native episode post ID, actual episode number, has direct media]
-      episodes: unique.map(e => [e.id, e.n, e.media ? 1 : 0]).sort((a, b) => a[1] - b[1]),
+      episodes: unique.map(e => [e.id, e.n, e.media ? 1 : 0, e.url]).sort((a, b) => a[1] - b[1]),
       image: records.find(e => e.image)?.image || 0,
       excludedEpisodes: records.length - unique.length,
     });

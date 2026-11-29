@@ -844,6 +844,37 @@ function dimaIndependentStreams(s, season, episode) {
     url: u.href, behaviorHints: { notWebReady: true, bingeGroup: dimaKey(s), filename: `${dimaKey(s)}-S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}.mp4` } }];
 }
 
+// Native groups preserve the site's own season/part boundary. No title matching.
+function dimaNativeEntries() { return ((INDEX.dimaLibrary || {}).works || []).filter(w => w.episodes.some(e => e[2])); }
+function dimaNativeKey(w) { return 'dimanative-' + w.id; }
+function dimaNativeCard(w, origin) {
+  return { id: dimaNativeKey(w), type: 'series', name: w.name, poster: w.poster || origin + '/logo.svg',
+    description: 'ديما تون — مجموعة المصدر الأصلية؛ الحلقات ذات الرقم المتعارض أو الرابط المفقود مستبعدة. توفر الرابط لا يضمن تشغيل الفيديو.' };
+}
+function dimaNativeVideos(w) {
+  return w.episodes.filter(e => e[2]).map(e => ({ id: dimaNativeKey(w) + ':1:' + e[1],
+    season: 1, episode: e[1], title: 'الحلقة ' + e[1] }));
+}
+function dimaUnifiedCards(origin) {
+  const legacy = dimaEntries();
+  const represented = new Set(Object.values((INDEX.dima || {}).playbackMap || {}).map(i => legacy[i]).filter(Boolean).map(dimaKey));
+  // Only suppress source-native groups when every episode URL+number was found
+  // in the same legacy work during the census, not merely a similar title.
+  const legacyKeys = new Set(legacy.map(s => s.parts[0].f));
+  return [
+    ...legacy.filter(s => !represented.has(dimaKey(s))).map(s => dimaCard(s, origin)),
+    ...dimaNativeEntries().filter(w => !w.legacy || !legacyKeys.has(w.legacy)).map(w => dimaNativeCard(w, origin)),
+  ];
+}
+function addDimaCards(metas, origin, query) {
+  const q = normTitle(query || '');
+  const ids = new Set(metas.map(m => m.id));
+  for (const card of dimaUnifiedCards(origin)) {
+    if (ids.has(card.id) || (q && !normTitle(card.name).includes(q))) continue;
+    ids.add(card.id); metas.push(card);
+  }
+}
+
 // ---- manifest -------------------------------------------------------------
 // Filtering/sorting shared by the plain catalogues: 'جودة' (quality floor) and
 // 'ترتيب' (newest / best quality / highest rating) as Nuvio extras.
@@ -976,7 +1007,7 @@ async function buildManifest(url) {
     logo: `${url.origin}/logo.svg`,
     background: `${url.origin}/background.svg`,
     resources: ['catalog', 'meta', 'stream'], types: ['series', 'movie'],
-    idPrefixes: ['dimatoon-', 'tt', 'tmdb:', 'stardima:', 'jcseries-', 'jcartoon-', 'jcartoon:'], catalogs: [...series, { id: 'dimatoon', type: 'series', name: '📺 ديما تون — مصدر بديل', extra: searchExtra }, ...movies],
+    idPrefixes: ['dimanative-', 'dimatoon-', 'tt', 'tmdb:', 'stardima:', 'jcseries-', 'jcartoon-', 'jcartoon:'], catalogs: [...series, { id: 'dimatoon', type: 'series', name: '📺 ديما تون — مصدر بديل', extra: searchExtra }, ...movies],
     behaviorHints: { configurableFor: false, configurationRequired: false },
   };
 }
@@ -1296,9 +1327,10 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       if (type !== 'series') return notFound();
       const q = normTitle(extras.search || '');
       const skip = Math.max(0, Number.parseInt(extras.skip, 10) || 0);
-      const entries = dimaEntries().filter((s) => !q || normTitle(s.n).includes(q) || normTitle(dimaName(s)).includes(q))
-        .sort((a, b) => byTitleAr(dimaName(a), dimaName(b)));
-      return json({ metas: entries.slice(skip, skip + 100).map((s) => dimaCard(s, url.origin)) });
+      const cards = [...dimaEntries().filter(s => !q || normTitle(s.n).includes(q) || normTitle(dimaName(s)).includes(q)).map(s => dimaCard(s, url.origin)),
+        ...dimaNativeEntries().filter(w => !w.legacy && (!q || normTitle(w.name).includes(q))).map(w => dimaNativeCard(w, url.origin))]
+        .sort((a, b) => byTitleAr(a.name, b.name));
+      return json({ metas: cards.slice(skip, skip + 100) });
     }
 
     if (extras.search) {
@@ -1367,6 +1399,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           description: x.jc ? 'جودة ١٩٢٠×١٠٨٠ — FULL HD' : undefined,
         });
       }
+      if (type === 'series') addDimaCards(metas, url.origin, q);
       return json({ metas });
     }
 
@@ -1544,6 +1577,10 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       const extra = jcStandalone(key).map((x) => jcCard(x, type));
       if (extra.length) { metas.push(...extra); metas.sort((a, b) => byTitleAr(a.name, b.name)); }
     }
+    if (type === 'series' && !extras.genre) {
+      addDimaCards(metas, url.origin);
+      metas.sort((a, b) => byTitleAr(a.name, b.name));
+    }
     const tuned = applyQualitySort(metas, extras, type);
     if (tuned !== metas) { metas.length = 0; metas.push(...tuned); } // same array when nothing was asked for
 
@@ -1598,6 +1635,11 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     // A linked work can be asked for by IMDb or TMDB — translate it to our own key.
     const metaIdArg = externalKeyArg(requestedMetaId, type);
     if (metaIdArg == null) return notFound();
+    if (metaIdArg.startsWith('dimanative-')) {
+      const w = type === 'series' && dimaNativeEntries().find(w => dimaNativeKey(w) === metaIdArg);
+      if (!w) return notFound();
+      return json({ meta: { ...dimaNativeCard(w, url.origin), videos: dimaNativeVideos(w) } });
+    }
     if (metaIdArg.startsWith('dimatoon-')) {
       if (type !== 'series') return notFound();
       const s = dimaFind(metaIdArg.split(':')[0]);
@@ -1740,6 +1782,15 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         if (!hit || !hit.epId) return playbackUnavailable('metadata_unavailable', url.origin);
         streamId = 'stardima:' + hit.slug + ':' + hit.epId;
       }
+    }
+    if (streamId.startsWith('dimanative-')) {
+      const m = /^(dimanative-\d+):1:(\d+)$/.exec(streamId);
+      const w = type === 'series' && m && dimaNativeEntries().find(w => dimaNativeKey(w) === m[1]);
+      const e = w && w.episodes.find(e => e[1] === Number(m[2]) && e[2]);
+      const media = e && e[3];
+      if (!media || !/^https:\/\//.test(media)) return streamJson({ streams: [] });
+      return streamJson({ streams: [{ name: 'ديما تون · مباشر', title: w.name + ' — الحلقة ' + e[1], url: media,
+        behaviorHints: { notWebReady: true, bingeGroup: dimaNativeKey(w), filename: dimaNativeKey(w) + '-E' + e[1] + '.mp4' } }] });
     }
     if (streamId.startsWith('dimatoon-')) {
       if (type !== 'series') return notFound();
