@@ -6,6 +6,10 @@ on:
       - main
   workflow_dispatch:
     inputs:
+      refresh_dima:
+        description: 'Full public Dima REST census; save snapshots to this non-main branch'
+        type: boolean
+        default: false
       live_checks:
         description: 'Verify real sample media bytes, Range and next-episode hints after deployment'
         type: boolean
@@ -25,6 +29,21 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
+
+      - name: Census public Dima library
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_dima && github.ref != 'refs/heads/main'
+        run: node tools/census-dima.js
+
+      - name: Preserve complete census on the current branch
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_dima && github.ref != 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/dima-library.json docs/dima-census.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh complete public Dima census snapshots"
+            git push origin HEAD:"$GITHUB_REF_NAME"
+          fi
 
       - name: Rebuild Worker Bundle Fresh
         run: node src/build-worker.js
