@@ -1968,7 +1968,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           name: baseName + ' · سحابي',
           title: baseTitle + ' · عبر السحابة (Cloudflare)',
           url: `${origin}/proxy/embed?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
-          behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv) + '|cloud', filename: episodeFilename(srv) },
+          behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
         });
         shownHere++;
       }
@@ -2015,6 +2015,7 @@ const ALLOWED_TARGET_DOMAINS = [
   'stardima.com.im',
   'hyperwatching.com',
   'strema.top',
+  'iimag.top', // current source wrapper (inner target is validated separately)
   'savefiles.org',
   'jcartoon.top',
   'themoviedb.org',
@@ -2025,7 +2026,7 @@ const ALLOWED_TARGET_DOMAINS = [
   // uqload
   'uqload.to', 'uqload.co', 'uqload.io', 'uqload.ws', 'uqload.vc', 'uqload.is', 'uqload.com',
   // mixdrop
-  'mixdrop.co', 'mixdrop.to', 'mixdrop.sx', 'mixdrop.is', 'mixdrop.bz', 'mixdrop.ch', 'mixdrop.ms', 'mixdrop.gl',
+  'mixdrop.top', 'mxdrop.click', 'mxcontent.net', 'mixdrop.co', 'mixdrop.to', 'mixdrop.sx', 'mixdrop.is', 'mixdrop.bz', 'mixdrop.ch', 'mixdrop.ms', 'mixdrop.gl',
   // goodstream
   'goodstream.one', 'goodstream.co',
   // streamwish / streamhg / hgcloud
@@ -2053,7 +2054,7 @@ function isPermittedHost(targetUrlOrHostname) {
   if (path === '/proxy/embed') {
     const embedUrl = unb64url(url.searchParams.get('u') || '');
     if (!embedUrl) return textResponse('missing embed', 400);
-    if (!isPermittedHost(embedUrl)) return textResponse('forbidden embed domain', 403);
+    if (!isPermittedHost(embedUrl) || !isPermittedHost(unwrapEmbed(embedUrl))) return textResponse('forbidden embed domain', 403);
     const origin = url.origin;
     let lastStatus = 0;
     // Hosts refuse in bursts: hammering them four times in the same second never

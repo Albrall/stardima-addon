@@ -46,6 +46,13 @@ async function check(id, source) {
     }
     if (!tested) throw new Error('No sampled stream returned recognized media bytes');
     row.mediaBytes = true; row.streamName = tested.name;
+    if (source === 'primary') {
+      const cloud = streams.find(s => s.url.startsWith(base + '/proxy/embed?'));
+      if (cloud) {
+        row.cloudMediaBytes = await probeMedia(cloud.url, { timeout: 15000 });
+        if (!row.cloudMediaBytes) throw new Error('Primary cloud alternative did not return media bytes');
+      }
+    }
     // Only progressive MP4 is required to support byte-range seeking here.
     if (/\.mp4(?:\?|$)/i.test(tested.url)) {
       const range = await fetch(tested.url, { signal: AbortSignal.timeout(10000), headers: {
@@ -60,6 +67,7 @@ async function check(id, source) {
     const same = (next.data.streams || []).find(s => s.url && s.behaviorHints?.bingeGroup === group);
     row.nextEpisodeHints = !!group && !!same && tested.url !== same.url &&
       tested.behaviorHints?.filename !== same.behaviorHints?.filename;
+    if (!row.nextEpisodeHints) row.nextGroups = (next.data.streams || []).map(s => s.behaviorHints?.bingeGroup).filter(Boolean);
     if (!row.nextEpisodeHints) throw new Error('No distinct next episode with matching source group');
     row.ok = true;
   } catch (e) { row.error = e.message; }

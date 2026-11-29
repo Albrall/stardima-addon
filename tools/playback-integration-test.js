@@ -202,3 +202,19 @@ test('Simultaneous stream requests share metadata and server discovery', async (
   assert.equal(stats().serverCalls, 2, 'Discover each of the two editions once, not once per viewer');
   assert.deepEqual(replies[0], replies[1]);
 });
+
+test('Direct and cloud transport retain the same source group for cold next episodes', async () => {
+  const { request } = routerFixture();
+  const result = await request('/stream/series/stardima:show:101.json');
+  const direct = result.streams.find(s => s.url?.startsWith('https://host.example/101'));
+  const cloud = result.streams.find(s => s.url?.includes('/proxy/embed?'));
+  assert.equal(direct.behaviorHints.bingeGroup, cloud.behaviorHints.bingeGroup);
+});
+
+test('Permitted wrappers cannot resolve arbitrary inner domains', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const wrapper = 'https://iimag.top/embed2/?id=' + encodeURIComponent('http://127.0.0.1/private');
+  const token = Buffer.from(wrapper).toString('base64url');
+  const response = await worker.fetch(new Request('https://addon.example/proxy/embed?u=' + token), {}, {});
+  assert.equal(response.status, 403);
+});
