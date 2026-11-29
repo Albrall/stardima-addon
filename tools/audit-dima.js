@@ -1,0 +1,10 @@
+import { createRequire } from 'node:module';
+import { writeFileSync, mkdirSync } from 'node:fs';
+const require = createRequire(import.meta.url);
+const { auditDima } = require('../src/lib/dima-audit.js');
+const report = auditDima(require('../src/dima.json'), require('../src/catalog-index.min.json'));
+const { playbackMap, ...output } = report;
+mkdirSync(new URL('../docs/', import.meta.url), { recursive: true });
+writeFileSync(new URL('../docs/dima-audit.json', import.meta.url), JSON.stringify(output, null, 2) + '\n');
+console.log(JSON.stringify(report.summary, null, 2));
+console.log('Report: docs/dima-audit.json (offline audit, not a playback guarantee)');

@@ -17,7 +17,7 @@
 // ============================================================
 export default {
   async fetch(request) {
-    const REAL = 'https://stardima-s7.cartoon.com.im';
+    const REAL = 'https://stardima-s7.stardima.com.im';
     const url = new URL(request.url);
     const target = REAL + url.pathname + url.search;
 

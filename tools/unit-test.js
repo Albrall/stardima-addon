@@ -188,7 +188,7 @@ test('Dima standalone shelf works with all upstream requests offline', async () 
     assert.equal(first.metas.length, 100);
     assert.ok(first.metas.every(m => /^https:\/\//.test(m.poster)), 'Every Dima card has an HTTPS poster or local fallback');
     const digimon = first.metas.find(m => m.id === 'dimatoon-digimon-adventure-part-1');
-    assert.ok(digimon.poster.startsWith('https://image.tmdb.org/'), 'Known series uses its actual cached artwork');
+    assert.ok(!digimon.poster.endsWith('/logo.svg'), 'Known series uses exact-title cached artwork rather than a mismatched edition');
     const digimonMeta = await request(`/meta/series/${digimon.id}.json`);
     assert.equal(digimonMeta.meta.poster, digimon.poster, 'Detail and catalog artwork agree');
     const second = await request('/catalog/series/dimatoon/skip=100.json');
@@ -197,7 +197,7 @@ test('Dima standalone shelf works with all upstream requests offline', async () 
     const source = dima.series.find(s => s.parts.some(p => p.p > 1));
     const id = 'dimatoon-' + source.parts[0].f;
     const { meta } = await request(`/meta/series/${id}.json`);
-    assert.equal(meta.name, source.n);
+    assert.equal(meta.name, (require('../src/dima-presentation.json').items[source.parts[0].f] || {}).name || source.n);
     assert.equal(meta.videos.length, source.parts.reduce((n, p) => n + p.e.length, 0));
     const episode = meta.videos.find(v => v.season > 1);
     const part = source.parts.find(p => p.p === episode.season);
@@ -215,4 +215,175 @@ test('Dima standalone shelf works with all upstream requests offline', async () 
     assert.equal(wrongType.status, 404);
     assert.equal(networkCalls, 0, 'Independent routes must never contact Stardima or other upstreams');
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Dima backup requires exact mapped season and episode', async () => {
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  const source = fs.readFileSync(path.join(__dirname, '../src/worker-router.js'), 'utf8');
+  const start = source.indexOf('function dimaEpisode(');
+  const end = source.indexOf('// Independent Dima shelf:', start);
+  const context = vm.createContext({ INDEX: { dima: {
+    map: { mapped: 0 }, playbackMap: { mapped: 0 }, series: [{ parts: [
+      { p: 1, f: 'part-one', b: 'https://media.example/one/', e: [1, 3] },
+      { p: 2, f: 'part-two', b: 'https://media.example/two/', e: [1], x: { 1: 'special.mp4' } },
+    ] }],
+  } } });
+  vm.runInContext(source.slice(start, end), context);
+  assert.equal(context.dimaEpisode('mapped', 1, 3), 'https://media.example/one/part-one-3.mp4');
+  assert.equal(context.dimaEpisode('mapped', 2, 1), 'https://media.example/two/special.mp4');
+  for (const [slug, season, episode] of [
+    ['unknown', 1, 1], ['mapped', 3, 1], ['mapped', 1, 2], ['mapped', 1, '1junk'],
+  ]) assert.equal(context.dimaEpisode(slug, season, episode), null);
+  const stream = context.dimaStreams('mapped', 2, 1)[0];
+  assert.equal(stream.name, 'ديما تون — احتياطي');
+  assert.ok(!stream.name.includes('✓'));
+  assert.ok(source.includes('const finalStreams = [...directFast, ...cloudFallback, ...jcFirst, ...direct];'),
+    'Primary sources must precede Dima backup');
+});
+
+test('Media probe rejects error pages and verifies HLS media bytes', async () => {
+  const { probeMedia } = require('../src/lib/media-probe.js');
+  const original = globalThis.fetch;
+  const mp4 = new Uint8Array(24); mp4.set([102, 116, 121, 112], 4);
+  const run = async (responses) => {
+    let calls = 0;
+    globalThis.fetch = async (url, opts) => {
+      assert.equal(opts.headers.Range, 'bytes=0-65535');
+      const entry = responses[calls++];
+      assert.ok(entry, 'Probe must have a bounded request count');
+      if (entry.url) assert.equal(url, entry.url);
+      return new Response(entry.body, { status: entry.status || 200 });
+    };
+    return probeMedia('https://video.example/start', { timeout: 100 });
+  };
+  try {
+    assert.equal(await run([{ body: '<html>Access denied</html>' }]), false);
+    assert.equal(await run([{ body: '' }]), false);
+    assert.equal(await run([{ body: mp4, status: 403 }]), false);
+    assert.equal(await run([{ body: mp4, status: 206 }]), true);
+    assert.equal(await run([
+      { body: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nchild.m3u8' },
+      { url: 'https://video.example/child.m3u8', body: '#EXTM3U\n#EXTINF:10,\nchunk.mp4' },
+      { url: 'https://video.example/chunk.mp4', body: mp4 },
+    ]), true);
+    assert.equal(await run([
+      { body: '#EXTM3U\n#EXTINF:10,\nchunk.ts' },
+      { body: '<html>Expired token</html>' },
+    ]), false);
+    assert.equal(await run([{ body: '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\nchunk.ts' }]), false);
+    globalThis.fetch = async () => { throw new Error('network failure'); };
+    assert.equal(await probeMedia('https://video.example/start'), false);
+  } finally { globalThis.fetch = original; }
+});
+
+test('Server verification cache is episode-specific and expires', async () => {
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  let now = 100000;
+  const context = vm.createContext({
+    module: { exports: {} }, Date: { now: () => now }, setTimeout, clearTimeout,
+    URL, AbortController,
+    require(name) {
+      if (name === './stardima') return {};
+      if (name === './hosts') return {
+        UA: 'test', unwrapEmbed: u => u, resolveHost: async url => ({ url: url + '/media', type: 'mp4' }),
+      };
+      if (name === './media-probe') return { probeMedia: async () => true };
+      if (name === './async-tools') return require('../src/lib/async-tools.js');
+      throw new Error(name);
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/lib/resolver.js'), 'utf8'), context);
+  const resolver = context.module.exports;
+  const first = { embedUrl: 'https://host.example/episode-one', name: 'test' };
+  const second = { embedUrl: 'https://host.example/episode-two', name: 'test' };
+  const jobs = [];
+  await resolver.orderServers([first], { waitUntil: p => jobs.push(p) });
+  await Promise.all(jobs);
+  assert.equal(resolver.serverHealth(first), 'ok');
+  assert.equal(resolver.serverHealth(second), 'unknown');
+  assert.equal(resolver.serverResolved(second), null, 'Do not return another episode video');
+  now += 31 * 60 * 1000;
+  assert.equal(resolver.serverHealth(first), 'unknown');
+  assert.equal(resolver.serverResolved(first), null, 'Expired signed URLs must not be reused');
+});
+
+test('Dima mapping audit excludes spin-offs, remakes and guessed seasons', () => {
+  const { auditDima } = require('../src/lib/dima-audit.js');
+  const dima = require('../src/dima.json');
+  const catalog = require('../src/catalog-index.min.json');
+  const audit = auditDima(dima, catalog);
+  assert.equal(audit.summary.indexIssues, 0);
+  for (const slug of ['68ce88449595e', 'video-198', '68d14a4495d5f', '695c02df309a5']) {
+    assert.ok(dima.map[slug] != null, 'Regression fixture must exist');
+    assert.equal(audit.playbackMap[slug], undefined, 'Do not substitute a spin-off/remake');
+  }
+  assert.equal(audit.playbackMap['video-98'], dima.map['video-98'], 'Exact title remains eligible');
+  assert.ok(audit.summary.eligibleMappings > 0);
+  assert.ok(audit.summary.excludedMappings > 0);
+  assert.equal(audit.summary.eligibleMappings + audit.summary.excludedMappings, Object.keys(dima.map).length);
+  // Ambiguous duplicate season/episode coordinates must fail closed.
+  const broken = auditDima({ map: { a: 0 }, series: [{ n: 'اختبار', parts: [
+    { p: 1, f: 'test', b: 'https://media.example/', e: [1, 1] },
+  ] }] }, { series: { items: [['a', 'اختبار']] } });
+  assert.equal(broken.playbackMap.a, undefined);
+  assert.equal(broken.summary.indexIssues, 1);
+});
+
+test('Unavailable playback returns an honest informational row, not a video', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('offline'); };
+  try {
+    const response = await worker.fetch(new Request('https://addon.example/stream/series/stardima:missing-work:123.json'), {}, { waitUntil() {} });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const body = await response.json();
+    assert.equal(body.diagnostics.reason, 'source_unavailable');
+    assert.equal(body.streams.length, 1);
+    assert.equal(body.streams[0].url, undefined);
+    assert.ok(body.streams[0].externalUrl.startsWith('https://addon.example/playback-help?'));
+    const help = await worker.fetch(new Request(body.streams[0].externalUrl), {}, {});
+    assert.equal(help.status, 200);
+    assert.ok((await help.text()).includes('وليست رابط فيديو'));
+    const unsafe = await worker.fetch(new Request('https://addon.example/playback-help?reason=%3Cscript%3Ebad%3C/script%3E'), {}, {});
+    assert.ok(!(await unsafe.text()).includes('<script>'));
+  } finally { globalThis.fetch = original; }
+});
+
+test('Dima presentation fixes names without changing episode identity or backup eligibility', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const dima = require('../src/dima.json');
+  const { auditDima } = require('../src/lib/dima-audit.js');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('Artwork must not request source metadata'); };
+  const get = async route => (await worker.fetch(new Request('https://addon.example' + route), {}, {})).json();
+  try {
+    const id = 'dimatoon-spongebob-part-8';
+    const { meta } = await get(`/meta/series/${id}.json`);
+    assert.equal(meta.name, 'سبونج بوب — مجموعة الجزء 8');
+    assert.ok(meta.poster.startsWith('https://image.tmdb.org/'));
+    const stored = dima.series.find(s => s.parts[0].f === 'spongebob-part-8');
+    assert.equal(meta.videos[0].season, stored.parts[0].p, 'Presentation must not renumber stored seasons');
+    const streams = await get(`/stream/series/${meta.videos[0].id}.json`);
+    assert.ok(streams.streams[0].url.startsWith(stored.parts[0].b));
+    const hits = await get('/catalog/series/dimatoon/search=' + encodeURIComponent('مجموعة الجزء 8') + '.json');
+    assert.ok(hits.metas.some(x => x.id === id));
+    const oldSearch = await get('/catalog/series/dimatoon/search=' + encodeURIComponent(stored.n) + '.json');
+    assert.ok(oldSearch.metas.some(x => x.id === id), 'Old title search remains supported');
+    const grendizer = await get('/meta/series/dimatoon-grendizer.json');
+    assert.ok(!grendizer.meta.poster.includes('ar9zczxOP3WHUF0uiDAaexSd60i'), 'Do not borrow Grendizer U remake artwork');
+    const audit = auditDima(dima, require('../src/catalog-index.min.json'));
+    assert.equal(audit.playbackMap['695c02df309a5'], undefined, 'Artwork alias must not approve playback of a remake');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Primary client uses the canonical source and rejects blank HTTP-200 metadata', async () => {
+  assert.equal(stardima.BASE, 'https://stardima-s7.stardima.com.im');
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<html><body>temporarily unavailable</body></html>');
+  try {
+    await assert.rejects(stardima.getSeriesMeta('test'), /invalid source metadata page/);
+  } finally { globalThis.fetch = original; }
 });

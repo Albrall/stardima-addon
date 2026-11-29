@@ -6,6 +6,8 @@
 // Returns a list of playable streams (one per working server).
 
 const stardima = require('./stardima');
+const { probeMedia } = require('./media-probe');
+const { withTimeout, mapLimit } = require('./async-tools');
 const { resolveHost, unwrapEmbed, UA } = require('./hosts');
 
 function decodeEntities(s) {
@@ -32,7 +34,7 @@ function extractInertiaProps(html) {
 async function getHyperwatchingServers(watchUrl) {
   let html;
   try {
-    const res = await fetch(watchUrl, { headers: { 'User-Agent': UA, 'Referer': stardima.BASE + '/', 'Accept-Language': 'en-US,en;q=0.9' } });
+    const res = await fetch(watchUrl, { signal: AbortSignal.timeout(6000), headers: { 'User-Agent': UA, 'Referer': stardima.BASE + '/', 'Accept-Language': 'en-US,en;q=0.9' } });
     html = await res.text();
   } catch (e) { return { servers: [], pending: 0 }; }
   const props = extractInertiaProps(html);
@@ -40,20 +42,24 @@ async function getHyperwatchingServers(watchUrl) {
   if (!video || !video.hashid || !Array.isArray(video.servers)) return { servers: [], pending: 0 };
   const hashid = video.hashid;
   const base = new URL(watchUrl).origin; // https://v2.hyperwatching.com
-  const servers = [];
   let pending = 0;
-  for (const s of video.servers) {
-    if (s.status && s.status !== 'completed') { pending++; continue; }
-    // Resolve the actual host embed url for this server
+  const completed = video.servers.filter((s) => {
+    if (s.status && s.status !== 'completed') { pending++; return false; }
+    return true;
+  });
+  // Bounded concurrency, stable order: one slow host no longer blocks each next host.
+  const results = await mapLimit(completed.slice(0, 12), 4, async (s) => {
     try {
       const res = await fetch(`${base}/embed/${hashid}/server/${s.id}/url`, {
+        signal: AbortSignal.timeout(4000),
         headers: { 'User-Agent': UA, 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'Referer': watchUrl },
       });
-      if (!res.ok) continue;
+      if (!res.ok) { await res.body?.cancel(); return null; }
       const data = await res.json();
-      if (data && data.watch_url) servers.push({ name: s.name || ('server ' + s.server_id), embedUrl: decodeEntities(data.watch_url), is_vip: !!s.is_vip });
-    } catch (e) { /* skip this server */ }
-  }
+      return data && data.watch_url ? { name: s.name || ('server ' + s.server_id), embedUrl: decodeEntities(data.watch_url), is_vip: !!s.is_vip } : null;
+    } catch (e) { return null; }
+  });
+  const servers = results.filter(Boolean);
   return { servers, pending };
 }
 
@@ -116,32 +122,31 @@ function hostRank(srv) {
   for (const [re, r] of HOST_PRIORITY) if (re.test(s)) return r;
   return 7;
 }
-// Host health memory. A static priority puts the habitual winner (uqload) first
-// with zero latency; background probes then demote hosts that start failing, so
-// the *next* request is already correct.
-const _health = new Map(); // hostname -> { ok: boolean, t: number }
-const HEALTH_OK_TTL = 30 * 60 * 1000;
+// Per-episode health memory. Static host priority is only an initial preference;
+// verification never leaks success or signed media URLs between episodes.
+const _health = new Map(); // episode embed URL -> { ok, t, resolved }
+function freshHealth(srv) {
+  const key = hostKeyOf(srv), h = _health.get(key);
+  if (h && Date.now() - h.t <= (h.ok ? HEALTH_OK_TTL : HEALTH_FAIL_TTL)) return h;
+  _health.delete(key);
+  return null;
+}
+const HEALTH_OK_TTL = 5 * 60 * 1000;
 const HEALTH_FAIL_TTL = 2 * 60 * 1000; // short: these hosts come and go by the minute
 
 function hostKeyOf(srv) {
-  // health belongs to the host that serves the file, not to the wrapper around it
-  try { return new URL(unwrapEmbed(srv.embedUrl)).hostname.replace(/^www\./, ''); } catch (e) { return ''; }
+  // A successful episode must never validate a different file on the same host.
+  try { return new URL(unwrapEmbed(srv.embedUrl)).href; } catch (e) { return ''; }
 }
 function healthPenalty(srv) {
-  const h = _health.get(hostKeyOf(srv));
+  const h = freshHealth(srv);
   if (!h) return 0;
   if (Date.now() - h.t > (h.ok ? HEALTH_OK_TTL : HEALTH_FAIL_TTL)) return 0;
   return h.ok ? -0.5 : 20; // known-good floats up, known-dead sinks (no exceptions)
 }
-// A host counts as healthy only when the whole chain answers: embed -> resolved
-// file -> the first bytes. Resolving alone is not enough — several hosts hand out
+// An episode counts as healthy only when the whole chain answers: embed -> resolved
+// file -> recognized media bytes (including an HLS segment). Resolving alone is not enough — several hosts hand out
 // a link and then refuse it (403) the moment the player actually opens it.
-async function fetchWith(url, opts, ms) {
-  const ctrl = new AbortController();
-  const to = setTimeout(() => ctrl.abort(), ms);
-  try { return await fetch(url, { ...opts, signal: ctrl.signal }); }
-  finally { clearTimeout(to); }
-}
 async function verifyServer(srv, ms = 9000) {
   // Hosts refuse in bursts: Mixdrop answers seven requests out of ten, so one unlucky
   // probe must not hide a working server for the next two minutes. Try twice.
@@ -151,25 +156,32 @@ async function verifyServer(srv, ms = 9000) {
     try { r = await resolveHost(srv.embedUrl); } catch (e) { r = null; }
     if (!r || !r.url) continue;
     try {
-      const res = await fetchWith(r.url, { headers: { 'User-Agent': UA, Referer: r.referer, Accept: '*/*', Range: 'bytes=0-1000' } }, ms);
-      if (res && (res.ok || res.status === 206)) return r;
+      const headers = { 'User-Agent': UA, Accept: '*/*' };
+      if (r.referer) headers.Referer = r.referer;
+      if (await probeMedia(r.url, { headers, timeout: ms })) return r;
     } catch (e) { /* try once more */ }
   }
   return false;
 }
+const _pendingProbes = new Map();
 function probeServers(servers, slots) {
   const jobs = [];
   for (const srv of servers.slice(0, slots || 3)) {
     const key = hostKeyOf(srv);
     if (!key || !/^https?:/i.test(srv.embedUrl || '')) continue;
-    jobs.push(
-      verifyServer(srv)
-        .then((resolved) => {
-          if (resolved && resolved.url) srv.resolved = resolved;
-          _health.set(key, { ok: !!resolved, t: Date.now(), resolved: resolved || null });
-        })
-        .catch(() => { _health.set(key, { ok: false, t: Date.now(), resolved: null }); })
-    );
+    if (freshHealth(srv)) continue;
+    let job = _pendingProbes.get(key);
+    if (!job) {
+      if (_pendingProbes.size >= 100) continue;
+      // Do not keep pending entries forever if a host resolver stalls.
+      job = withTimeout(verifyServer(srv), 20000, false).catch(() => false).then((resolved) => {
+        if (_health.size >= 500 && !_health.has(key)) _health.delete(_health.keys().next().value);
+        _health.set(key, { ok: !!resolved, t: Date.now(), resolved: resolved || null });
+        return !!resolved;
+      }).finally(() => _pendingProbes.delete(key));
+      _pendingProbes.set(key, job);
+    }
+    jobs.push(job);
   }
   return jobs;
 }
@@ -181,38 +193,28 @@ async function orderServers(servers, opts = {}) {
     .sort((a, b) => a.rank - b.rank || a.i - b.i);
   const out = ranked.map((x) => x.s);
   const jobs = probeServers(out, opts.maxProbe || 4);
-  if (opts.verifyBudget) {
-    // wait a moment for the probes, then put the ones that answered first — this is what
-    // stops the player from opening a dead host and making you tap three servers
-    try {
-      await Promise.race([
-        Promise.all(jobs),
-        new Promise((r) => setTimeout(r, opts.verifyBudget)),
-      ]);
-      const rank = (srv) => {
-        const h = _health.get(hostKeyOf(srv));
-        if (!h) return 1;               // unknown → middle
-        return h.ok ? 0 : 2;            // verified → first, known-failed → last
-      };
-      return out
-        .map((s, i) => ({ s, i, r: rank(s) }))
-        .sort((a, b) => a.r - b.r || a.i - b.i)
-        .map((x) => x.s);
-    } catch (e) { /* fall through to the instant order */ }
-  }
   if (opts.waitUntil) { try { opts.waitUntil(Promise.all(jobs)); } catch (e) { /* no ctx */ } }
-  return out;
+  if (opts.verifyBudget && jobs.length && !out.some(s => serverHealth(s) === 'ok')) {
+    // Return as soon as one source is verified, not after the slowest probe.
+    const firstWorking = new Promise(resolve => {
+      let remaining = jobs.length;
+      for (const job of jobs) job.then(ok => { if (ok || --remaining === 0) resolve(); });
+    });
+    await withTimeout(firstWorking, opts.verifyBudget, undefined);
+  }
+  const rank = srv => serverHealth(srv) === 'ok' ? 0 : serverHealth(srv) === 'bad' ? 2 : 1;
+  return out.map((s, i) => ({ s, i, r: rank(s) }))
+    .sort((a, b) => a.r - b.r || a.i - b.i).map(x => x.s);
 }
 
 function serverHealth(srv) {
-  const h = _health.get(hostKeyOf(srv));
+  const h = freshHealth(srv);
   if (!h) return 'unknown';
   if (!h.ok) return 'bad';
   return 'ok';
 }
 function serverResolved(srv) {
-  if (srv && srv.resolved && srv.resolved.url) return srv.resolved;
-  const h = _health.get(hostKeyOf(srv));
+  const h = freshHealth(srv);
   return h && h.ok && h.resolved && h.resolved.url ? h.resolved : null;
 }
 

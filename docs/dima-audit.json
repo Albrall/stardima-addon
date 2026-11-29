@@ -1,0 +1,943 @@
+{
+  "summary": {
+    "sourceSeries": 118,
+    "sourceEpisodes": 6845,
+    "existingMappings": 116,
+    "eligibleMappings": 75,
+    "excludedMappings": 41,
+    "mappedSourceSeries": 68,
+    "indexIssues": 0
+  },
+  "caveat": "Exact normalized titles only. Dub, edition and episode content are not verified; live metadata must supply exact season and episode. Excluded works remain available in the independent catalog.",
+  "mappings": [
+    {
+      "slug": "68d14b5124e02",
+      "sourceTitle": "أبطال الديجيتال الجزء 3",
+      "targetTitle": "ابطال الديجيتال",
+      "index": 11,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "68d14ab344d8f",
+      "sourceTitle": "أبطال الديجيتال الجزء 4",
+      "targetTitle": "ابطال الديجيتال",
+      "index": 11,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "694a9676651aa",
+      "sourceTitle": "أبطال الديجيتال الجزء الرابع",
+      "targetTitle": "ابطال الديجيتال",
+      "index": 11,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "68d14a4495d5f",
+      "sourceTitle": "ابطال الديجيتال نسخه 2020",
+      "targetTitle": "ابطال الديجيتال",
+      "index": 11,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "video-98",
+      "sourceTitle": "أبطال الكرة",
+      "targetTitle": "ابطال الكره",
+      "index": 64,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69301a8c1723c",
+      "sourceTitle": "أبطال الكرة - كرة قدم الشوارع",
+      "targetTitle": "ابطال الكره",
+      "index": 64,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "697bf9271b841",
+      "sourceTitle": "ابطال الكرة الحرة",
+      "targetTitle": "ابطال الكره",
+      "index": 64,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "6a00718e96aba",
+      "sourceTitle": "أبطال الكرة فرسان المجرة",
+      "targetTitle": "ابطال الكره",
+      "index": 64,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "6a01ac9c5e8cb",
+      "sourceTitle": "أبطال الكرة ميزان آريس",
+      "targetTitle": "ابطال الكره",
+      "index": 64,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "694a98e91e939",
+      "sourceTitle": "أسرار المحيط",
+      "targetTitle": "اسرار المحيط",
+      "index": 72,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69352651da5c0",
+      "sourceTitle": "أسطورة زورو",
+      "targetTitle": "اسطوره زورو",
+      "index": 97,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6a539d4b7c6a7",
+      "sourceTitle": "التنين الصغير",
+      "targetTitle": "التنين الصغير",
+      "index": 1,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "691f2fcccce51",
+      "sourceTitle": "الجاسوسات",
+      "targetTitle": "الجاسوسات",
+      "index": 4,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "694ae96005e6c",
+      "sourceTitle": "الحديقة السرية",
+      "targetTitle": "الحديقه السريه",
+      "index": 94,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6926d1ab9049a",
+      "sourceTitle": "الدببة الثلاثة",
+      "targetTitle": "الدببه الثلاثه",
+      "index": 101,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69e7e3d081999",
+      "sourceTitle": "الدببة الثلاثة Shorts",
+      "targetTitle": "الدببه الثلاثه",
+      "index": 101,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "693703a4b64d8",
+      "sourceTitle": "السنافر",
+      "targetTitle": "السنافر",
+      "index": 89,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6937037d1a906",
+      "sourceTitle": "السنافر",
+      "targetTitle": "السنافر",
+      "index": 89,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "694d57a2067a1",
+      "sourceTitle": "الشجعان الثلاثة",
+      "targetTitle": "الشجعان الثلاثه",
+      "index": 90,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6925a21033ff5",
+      "sourceTitle": "العرض العاديّ",
+      "targetTitle": "العرض العادي",
+      "index": 81,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "68d528aaba0ba",
+      "sourceTitle": "العرض العادي",
+      "targetTitle": "العرض العادي",
+      "index": 81,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6a0252e58ec30",
+      "sourceTitle": "العرض العادي الأشرطة الضائعة",
+      "targetTitle": "العرض العادي",
+      "index": 81,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "68cd29fce6d84",
+      "sourceTitle": "الفأر الخطر",
+      "targetTitle": "فار الخطر",
+      "index": 53,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "video-58",
+      "sourceTitle": "المحقق كونان",
+      "targetTitle": "المحقق كونان",
+      "index": 27,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "68ce88449595e",
+      "sourceTitle": "المحقق كونان: المجرم هانزاوا",
+      "targetTitle": "المحقق كونان",
+      "index": 27,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "6919d4e866929",
+      "sourceTitle": "المحقق كونان: وقت زيرو لشرب الشاي",
+      "targetTitle": "المحقق كونان",
+      "index": 27,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "69c55b0a05de4",
+      "sourceTitle": "المقاتل النبيل",
+      "targetTitle": "المقاتل النبيل",
+      "index": 109,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "68dd146ec96ec",
+      "sourceTitle": "الهداف",
+      "targetTitle": "الهداف",
+      "index": 52,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "695cf5d332d8e",
+      "sourceTitle": "أنا وأخي",
+      "targetTitle": "انا واخي",
+      "index": 98,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69185154e10c1",
+      "sourceTitle": "إيروكا",
+      "targetTitle": "ايروكا",
+      "index": 13,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "video-260",
+      "sourceTitle": "باكوغان",
+      "targetTitle": "باكوغان",
+      "index": 23,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "video-286",
+      "sourceTitle": "باكوغان معركة الكواكب",
+      "targetTitle": "باكوغان",
+      "index": 23,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "68e399af8dde7",
+      "sourceTitle": "باكي الخطاف",
+      "targetTitle": "باكي",
+      "index": 14,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "video-258",
+      "sourceTitle": "باكي المحارب",
+      "targetTitle": "باكي",
+      "index": 14,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "69a43e23507c4",
+      "sourceTitle": "باكي دو: الساموراي الذي لا يُقهر",
+      "targetTitle": "باكي",
+      "index": 14,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "video-259",
+      "sourceTitle": "باكي هانما ابن الغول",
+      "targetTitle": "باكي",
+      "index": 14,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "6925ff88dc5cf",
+      "sourceTitle": "بن تن",
+      "targetTitle": "بن تن كلاسيك",
+      "index": 65,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "6a9594a338d95",
+      "sourceTitle": "بوكيمون",
+      "targetTitle": "بوكيمون",
+      "index": 32,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69503220f40c3",
+      "sourceTitle": "بوكيمون: الطريق إلى القمة",
+      "targetTitle": "بوكيمون",
+      "index": 32,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "6a7b6c7567f22",
+      "sourceTitle": "بيل وسبستيان",
+      "targetTitle": "بيل وسبستيان",
+      "index": 21,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "695c02df309a5",
+      "sourceTitle": "جريندايزر يو",
+      "targetTitle": "جريندايزر",
+      "index": 88,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "69cc3bfa1aa27",
+      "sourceTitle": "جزيرة الكنز",
+      "targetTitle": "جزيره الكنز",
+      "index": 110,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "68efc0f01ddcd",
+      "sourceTitle": "جوني تيست",
+      "targetTitle": "جوني تيست",
+      "index": 51,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "68ece41c20b9a",
+      "sourceTitle": "جيمي نيوترون الفتى العبقري",
+      "targetTitle": "جيمي نيوترون",
+      "index": 107,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "693f16e88882f",
+      "sourceTitle": "حكايات جنجر",
+      "targetTitle": "حكايات جنجر",
+      "index": 116,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69ea27871d957",
+      "sourceTitle": "دامو ستحيل",
+      "targetTitle": "دامو ستحيل",
+      "index": 2,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "68cd2ad5a2e0a",
+      "sourceTitle": "داني الشبح",
+      "targetTitle": "داني الشبح",
+      "index": 80,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "694271b97df83",
+      "sourceTitle": "دراغون بول",
+      "targetTitle": "دراغون بول",
+      "index": 29,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "video-198",
+      "sourceTitle": "دراغون بول دايما",
+      "targetTitle": "دراغون بول",
+      "index": 29,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "video-200",
+      "sourceTitle": "دراغون بول زد",
+      "targetTitle": "دراغون بول زد",
+      "index": 25,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "694d661988eea",
+      "sourceTitle": "دروب ريمي",
+      "targetTitle": "دروب ريمي",
+      "index": 112,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69426f2253c6e",
+      "sourceTitle": "دورايمون",
+      "targetTitle": "دورايمون",
+      "index": 34,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "video-245",
+      "sourceTitle": "دورايمون -القط الآلي القادم من المستقبل مع أدواته العجيبة",
+      "targetTitle": "دورايمون",
+      "index": 34,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "video-130",
+      "sourceTitle": "ذات الشعر الأحمر",
+      "targetTitle": "ذات الشعر الاحمر",
+      "index": 117,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "695950c56fb22",
+      "sourceTitle": "رامي الصياد الصغير",
+      "targetTitle": "رامي الصياد الصغير",
+      "index": 99,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "692d7f4499fa0",
+      "sourceTitle": "روبن هود",
+      "targetTitle": "روبن هود",
+      "index": 102,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "692d7e37be505",
+      "sourceTitle": "ريمي الفتى الشريد",
+      "targetTitle": "ريمي الفتي الشريد",
+      "index": 26,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "video-59",
+      "sourceTitle": "زهرة الجبل",
+      "targetTitle": "زهره الجبل",
+      "index": 40,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69cc36b1dd151",
+      "sourceTitle": "زهرة والسيف المضيء",
+      "targetTitle": "زهره والسيف المضيء",
+      "index": 50,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "video-246",
+      "sourceTitle": "سالي",
+      "targetTitle": "سالي",
+      "index": 55,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69d18b3ee3f51",
+      "sourceTitle": "سالي في رحلة العجائب",
+      "targetTitle": "سالي",
+      "index": 55,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "69f0c7aaadb63",
+      "sourceTitle": "ساندي بل",
+      "targetTitle": "ساندي بل",
+      "index": 73,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69d04a328c84d",
+      "sourceTitle": "سانشيرو",
+      "targetTitle": "سانشيرو",
+      "index": 62,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "video-229",
+      "sourceTitle": "سبونج بوب سكوير بانتس",
+      "targetTitle": "سبونج بوب",
+      "index": 18,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "69ea2f7250d10",
+      "sourceTitle": "سكوبي دو",
+      "targetTitle": "سكوبي دو اللغز المفقود",
+      "index": 85,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "697a2b4d239a2",
+      "sourceTitle": "سلاحف النينجا",
+      "targetTitle": "سلاحف النينجا",
+      "index": 5,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69480ab2d3bed",
+      "sourceTitle": "سلاحف النينجا",
+      "targetTitle": "سلاحف النينجا",
+      "index": 5,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6926b6e5ab64c",
+      "sourceTitle": "سلاحف النينجا",
+      "targetTitle": "سلاحف النينجا",
+      "index": 5,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69ea6786144c8",
+      "sourceTitle": "سلاحف النينجا حول العالم",
+      "targetTitle": "سلاحف النينجا",
+      "index": 5,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "video-228",
+      "sourceTitle": "سلام دانك",
+      "targetTitle": "سلام دانك",
+      "index": 30,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69595ad9c61d5",
+      "sourceTitle": "شرلوك هولمز",
+      "targetTitle": "شرلوك هولمز",
+      "index": 43,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6990c347a8124",
+      "sourceTitle": "شما في البراري الخضراء",
+      "targetTitle": "شما في البراري الخضراء",
+      "index": 87,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69512f6e93c42",
+      "sourceTitle": "صقور الأرض",
+      "targetTitle": "صقور الارض",
+      "index": 42,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6a4e6013c8584",
+      "sourceTitle": "صوفيا الأولى: سحر ملكي",
+      "targetTitle": "صوفيا الاولي",
+      "index": 95,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "693fcadf20e3a",
+      "sourceTitle": "عالم الطباشير",
+      "targetTitle": "عالم الطباشير",
+      "index": 36,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "video-107",
+      "sourceTitle": "عالم غامبول المدهش",
+      "targetTitle": "عالم غامبول المدهش",
+      "index": 108,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69285ff7548a9",
+      "sourceTitle": "عالم غامبول المدهش الغريب",
+      "targetTitle": "عالم غامبول المدهش",
+      "index": 108,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "68efc16c24e37",
+      "sourceTitle": "غزاة من الفضاء جونكر",
+      "targetTitle": "غزاه من الفضاء جونكر",
+      "index": 3,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "68c7e8716b7f5",
+      "sourceTitle": "فارس وفادي",
+      "targetTitle": "فارس وفادي",
+      "index": 56,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69a81f0ed902b",
+      "sourceTitle": "فتاة المراعي",
+      "targetTitle": "فتاه المراعي كاتولي",
+      "index": 105,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "6a7b65ca50949",
+      "sourceTitle": "فتيات القوة",
+      "targetTitle": "فتيات القوه",
+      "index": 103,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "694a8b3e7f196",
+      "sourceTitle": "فتيات القوة",
+      "targetTitle": "فتيات القوه",
+      "index": 103,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6926d188471b3",
+      "sourceTitle": "فتيات القوة",
+      "targetTitle": "فتيات القوه",
+      "index": 103,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6a808b9716c03",
+      "sourceTitle": "فتيات القوة Z انمي",
+      "targetTitle": "فتيات القوه",
+      "index": 103,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "694a8bf040d73",
+      "sourceTitle": "فتيات القوة ميني",
+      "targetTitle": "فتيات القوه",
+      "index": 103,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "69b6fc331a63c",
+      "sourceTitle": "فلينستون",
+      "targetTitle": "فلينستون",
+      "index": 54,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "68c54d7399f76",
+      "sourceTitle": "كابتن تسوباسا",
+      "targetTitle": "كابتن تسوباسا",
+      "index": 111,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6a4bda098c71b",
+      "sourceTitle": "كعبول",
+      "targetTitle": "كعبول",
+      "index": 47,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69513d9803659",
+      "sourceTitle": "كونغ",
+      "targetTitle": "كونغ فو باندا",
+      "index": 24,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "6905de3b3212f",
+      "sourceTitle": "كونغ فو باندا مخالب القدر",
+      "targetTitle": "كونغ فو باندا",
+      "index": 24,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "video-100",
+      "sourceTitle": "كونغ فو باندا: أساطير الروعة",
+      "targetTitle": "كونغ فو باندا",
+      "index": 24,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "6905ddfe6e8f6",
+      "sourceTitle": "كونغ فو باندا: الفارس التنين",
+      "targetTitle": "كونغ فو باندا",
+      "index": 24,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "697e7dd40f3e5",
+      "sourceTitle": "لحن الحياة",
+      "targetTitle": "لحن الحياه",
+      "index": 49,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6a05fc609b811",
+      "sourceTitle": "ليدي أوسكار",
+      "targetTitle": "ليدي اوسكار",
+      "index": 83,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6a58dcffa497b",
+      "sourceTitle": "ليدي ليدي",
+      "targetTitle": "ليدي ليدي",
+      "index": 104,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "691576501acda",
+      "sourceTitle": "ماروكو الصغيرة",
+      "targetTitle": "ماروكو الصغيره",
+      "index": 68,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "video-250",
+      "sourceTitle": "ماروكو الصغيرة (سبيستون)",
+      "targetTitle": "ماروكو الصغيره",
+      "index": 68,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "68ce87db7b7fa",
+      "sourceTitle": "ماهر المغامر",
+      "targetTitle": "ماهر المغامر",
+      "index": 33,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6956c33951ba5",
+      "sourceTitle": "ماوكلي فتى الأدغال",
+      "targetTitle": "ماوكلي فتي الادغال",
+      "index": 35,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6955377066ef3",
+      "sourceTitle": "مدرسة الكونغ فو",
+      "targetTitle": "مدرسه الكونغ فو",
+      "index": 28,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "video-318",
+      "sourceTitle": "مدينة الغرينز الكبيرة",
+      "targetTitle": "مدينه الغرينز الكبيره",
+      "index": 63,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69553826c1a79",
+      "sourceTitle": "مدينة النخيل",
+      "targetTitle": "مدينه النخيل",
+      "index": 20,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "68e793c5a4d71",
+      "sourceTitle": "مغامرات جاكي شان",
+      "targetTitle": "مغامرات جاكي شان",
+      "index": 69,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69c2d33c98084",
+      "sourceTitle": "مغامرات سندباد",
+      "targetTitle": "مغامرات سندباد",
+      "index": 74,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6942769e2d00d",
+      "sourceTitle": "مغامرات فريد",
+      "targetTitle": "مغامرات فريد",
+      "index": 46,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6901570a808e5",
+      "sourceTitle": "مغامرات وادي الصبار",
+      "targetTitle": "مغامرات وادي الصبار",
+      "index": 61,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6910e8380d7b3",
+      "sourceTitle": "موكا موكا",
+      "targetTitle": "موكا موكا",
+      "index": 113,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6a1c2f2dbca3a",
+      "sourceTitle": "ميراكولوس تشيبي",
+      "targetTitle": "ميراكولوس",
+      "index": 38,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "video-235",
+      "sourceTitle": "نبيل التنس",
+      "targetTitle": "نبيل التنس",
+      "index": 12,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "695d501e15ac6",
+      "sourceTitle": "هايدي",
+      "targetTitle": "هايدي",
+      "index": 59,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "69443fb0ba74f",
+      "sourceTitle": "هايدي",
+      "targetTitle": "هايدي",
+      "index": 59,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6956bfc17f121",
+      "sourceTitle": "هزيم الرعد",
+      "targetTitle": "هزيم الرعد",
+      "index": 66,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "68e78f8861837",
+      "sourceTitle": "هيلدا",
+      "targetTitle": "هيلدا الشجاعه",
+      "index": 10,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "691d9d8d9de26",
+      "sourceTitle": "وادي الأمان",
+      "targetTitle": "وادي الامان",
+      "index": 8,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    },
+    {
+      "slug": "6921eca8acf08",
+      "sourceTitle": "وادي الأمان 2019",
+      "targetTitle": "وادي الامان",
+      "index": 8,
+      "status": "excluded",
+      "reason": "edition_or_title_mismatch"
+    },
+    {
+      "slug": "69d66e9874696",
+      "sourceTitle": "ياكاري",
+      "targetTitle": "ياكاري",
+      "index": 67,
+      "status": "eligible_exact_title",
+      "reason": "runtime_season_episode_check_required"
+    }
+  ],
+  "issues": []
+}

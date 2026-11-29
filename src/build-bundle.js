@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const ROOT = __dirname;
 
-const FILES = ['index.js', 'lib/stardima.js', 'lib/resolver.js', 'lib/hosts.js', 'lib/unpacker.js'];
+const FILES = ['index.js', 'lib/stardima.js', 'lib/resolver.js', 'lib/hosts.js', 'lib/unpacker.js', 'lib/media-probe.js', 'lib/async-tools.js'];
 
 function idOf(fromId, req) {
   const dir = path.dirname(fromId);

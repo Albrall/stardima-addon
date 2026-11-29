@@ -8,6 +8,7 @@ const {
 } = require('./lib/stardima');
 const { getServers, getMovieServers, orderServers, serverHealth, serverResolved } = require('./lib/resolver');
 const { resolveHost, unwrapEmbed, UA } = require('./lib/hosts');
+const { withTimeout, mapLimit } = require('./lib/async-tools');
 
 const NAME = 'كرتون زمان';
 // Measured again after the move off Cloudflare (2026-10-12), on Deno Deploy:
@@ -18,7 +19,7 @@ const NAME = 'كرتون زمان';
 //   Lulustream ✗ the CDN behind it (tnmr.org) 403s the segments
 // Anything still listed here gets a warning label instead of being hidden.
 const DEAD_FROM_EDGE = /lulustream|savefiles|hgcloud|streamhg/i;
-const VERSION = '3.10.2';
+const VERSION = '3.11.0';
 const ID = 'community.stardima';
 const CHUNK_SIZE = 450; // items per chunked catalog
 // 'single'  = two long catalogs (all series, all movies) — one list, nothing to navigate
@@ -86,7 +87,7 @@ async function resolveEpisodeId(slug, season, episode) {
   const spine = fm ? fm.primary : slug;
   const epMap = fm ? ((INDEX.families.epMap || {})[fm.primary] || {}) : {};
   let meta = null;
-  try { meta = await getSeriesMeta(spine); } catch (e) { return null; }
+  try { meta = await streamSeriesMeta(spine); } catch (e) { return null; }
   const key = season + ':' + episode;
   const own = new Map();
   for (const v of (meta && meta.videos) || []) own.set((v.season || 1) + ':' + (v.episode || 1), v);
@@ -98,7 +99,7 @@ async function resolveEpisodeId(slug, season, episode) {
 }
 async function firstEpisodeId(slug) {
   let meta = null;
-  try { meta = await getSeriesMeta(slug); } catch (e) { return null; }
+  try { meta = await streamSeriesMeta(slug); } catch (e) { return null; }
   const v = ((meta && meta.videos) || [])[0];
   return v ? { slug, epId: v.episodeId || String(v.id || '').split(':').pop() } : null;
 }
@@ -394,6 +395,28 @@ function keyOfEpisode(primary, slug, epId) {
     for (const [s, id] of map[k]) if (s === slug && String(id) === String(epId)) return k;
   }
   return null;
+}
+
+// Raw metadata is shared safely across requests, but callers receive clones because
+// /meta rewrites IDs and enriches the object. Never cache a failed/partial timeout.
+const _streamMetaFlights = new Map();
+const _streamServerFlights = new Map();
+async function streamSeriesMeta(slug) {
+  const key = 'rawSeries:' + slug;
+  const hit = _cache.get(key);
+  if (hit && Date.now() - hit.t < 5 * 60 * 1000) return structuredClone(hit.v);
+  let flight = _streamMetaFlights.get(slug);
+  if (!flight) {
+    if (_streamMetaFlights.size >= 100) throw new Error('metadata busy');
+    flight = (async () => {
+      const meta = await withTimeout(getSeriesMeta(slug, { signal: AbortSignal.timeout(4500) }), 4600, null);
+      if (!meta) throw new Error('metadata deadline');
+      if (meta.videos && meta.videos.length) _cache.set(key, { t: Date.now(), v: meta });
+      return meta;
+    })().finally(() => _streamMetaFlights.delete(slug));
+    _streamMetaFlights.set(slug, flight);
+  }
+  return structuredClone(await flight);
 }
 
 // ---- alphabetical catalog (embedded index + live newest pages) ------------
@@ -718,21 +741,18 @@ function jcStreams(fresh, origin, label, group) {
 // lifeboat: only offered when the embedded hosts cannot be played.
 function dimaEpisode(slug, season, episode) {
   const D = INDEX.dima;
-  if (!D || !D.series || !D.map) return null;
-  const i = D.map[slug];
+  if (!D || !D.series || !D.playbackMap) return null;
+  const i = D.playbackMap[slug];
   if (i == null) return null;
   const s = D.series[i];
   if (!s || !s.parts) return null;
   const want = parseInt(episode, 10);
   if (!want || want < 1) return null;
-  // Their numbering restarts every part (الجزء), so a season number is the honest
-  // key when we have one; otherwise count through the parts in order and take the
-  // n-th file — never a guess at a part that does not hold that episode.
-  const flat = [];
-  for (const p of s.parts) for (const n of p.e) flat.push({ p, n });
-  const sea = parseInt(season, 10);
-  let hit = sea > 1 ? flat.find((x) => x.p.p === sea && x.n === want) : null;
-  if (!hit) hit = flat[want - 1];
+  // Never flatten across parts: a missing season must not play another season.
+  const sea = Number(season);
+  if (!Number.isInteger(sea) || sea < 1 || !Number.isInteger(Number(episode))) return null;
+  const part = s.parts.find((p) => p.p === sea && p.e.includes(want));
+  const hit = part ? { p: part, n: want } : null;
   if (!hit) return null;
   const file = (hit.p.x && hit.p.x[hit.n]) || `${hit.p.f}-${hit.n}.mp4`;
   return `${hit.p.b}${file}`;
@@ -741,10 +761,10 @@ function dimaStreams(slug, season, episode) {
   const u = dimaEpisode(slug, season, episode);
   if (!u) return [];
   return [{
-    name: '٣٦٠p · ✓ يعمل',
-    title: `الحلقة ${episode} — نسخة مباشرة تعمل`,
+    name: 'ديما تون — احتياطي',
+    title: `الجزء ${season} الحلقة ${episode} — مصدر بديل مباشر`,
     url: u,
-    behaviorHints: { bingeGroup: 'direct' },
+    behaviorHints: { notWebReady: true, bingeGroup: 'dimatoon-backup|' + slug, filename: `dimatoon-${slug}-S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}.mp4` },
   }];
 }
 
@@ -755,6 +775,8 @@ function dimaEntries() {
   return ((INDEX.dima && INDEX.dima.series) || []).filter((s) =>
     s.n && s.parts && s.parts.length && s.parts[0].f);
 }
+function dimaPresentation(s) { return ((INDEX.dima || {}).presentation || {})[s.parts[0].f] || {}; }
+function dimaName(s) { return dimaPresentation(s).name || s.n; }
 function dimaFind(id) { return dimaEntries().find((s) => dimaKey(s) === id); }
 function dimaVideos(s) {
   const videos = [];
@@ -779,7 +801,8 @@ function dimaArtwork(s) {
     };
     for (const entry of dimaEntries()) {
       const i = (D.series || []).indexOf(entry);
-      const slugs = Object.keys(D.map || {}).filter((k) => D.map[k] === i);
+      const slugs = Object.keys(D.playbackMap || {}).filter((k) => D.playbackMap[k] === i);
+      const titles = [entry.n, dimaName(entry), dimaPresentation(entry).artworkTitle].filter(Boolean).map(normTitle);
       let poster;
       for (const slug of slugs) {
         const item = items.find((x) => x[0] === slug);
@@ -787,14 +810,14 @@ function dimaArtwork(s) {
         if (poster) break;
       }
       if (!poster) {
-        const matches = items.filter((x) => normTitle(x[1]) === normTitle(entry.n));
+        const matches = items.filter((x) => titles.includes(normTitle(x[1])));
         for (const item of matches) {
           poster = artOf(rOf('stardima:' + item[0])) || safePoster(item[2]);
           if (poster) break;
         }
       }
       if (!poster) {
-        const jc = ((INDEX.jcartoon || {}).series || []).find((x) => normTitle(x.title) === normTitle(entry.n));
+        const jc = ((INDEX.jcartoon || {}).series || []).find((x) => titles.includes(normTitle(x.title)));
         if (jc && /^https:\/\//.test(jc.poster || '')) poster = jc.poster;
       }
       _dimaArtwork.set(dimaKey(entry), poster);
@@ -803,9 +826,9 @@ function dimaArtwork(s) {
   return _dimaArtwork.get(dimaKey(s));
 }
 function dimaCard(s, origin) {
-  return { id: dimaKey(s), type: 'series', name: s.n,
+  return { id: dimaKey(s), type: 'series', name: dimaName(s),
     poster: dimaArtwork(s) || `${origin}/logo.svg`, posterShape: 'poster',
-    description: 'مصدر بديل: ديما تون — روابط مباشرة من فهرس محفوظ، توفر الفيديو غير مضمون.' };
+    description: 'مصدر بديل: ديما تون — روابط مباشرة من فهرس محفوظ، توفر الفيديو غير مضمون.' + (dimaName(s).includes('مجموعة الجزء') ? ' تسمية المجموعة من مجلد المصدر؛ ترقيم الحلقات الداخلي محفوظ كما هو.' : '') };
 }
 function dimaIndependentStreams(s, season, episode) {
   // Exact part+episode only. Never silently substitute a different season.
@@ -817,8 +840,8 @@ function dimaIndependentStreams(s, season, episode) {
     u = new URL(p.b + file);
     if (u.protocol !== 'https:') return [];
   } catch (e) { return []; }
-  return [{ name: 'ديما تون · مباشر', title: `${s.n} — الجزء ${season} الحلقة ${episode}`,
-    url: u.href, behaviorHints: { notWebReady: true, bingeGroup: dimaKey(s) } }];
+  return [{ name: 'ديما تون · مباشر', title: `${dimaName(s)} — الجزء ${season} الحلقة ${episode}`,
+    url: u.href, behaviorHints: { notWebReady: true, bingeGroup: dimaKey(s), filename: `${dimaKey(s)}-S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}.mp4` } }];
 }
 
 // ---- manifest -------------------------------------------------------------
@@ -1143,6 +1166,27 @@ const BACKGROUND_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192
   <circle cx="450" cy="750" r="2" fill="#fde047" opacity="0.3"/>
 </svg>`;
 
+// Informational Stremio/Nuvio row, never a fake playable URL.
+const PLAYBACK_MESSAGES = {
+  metadata_unavailable: 'تعذّر تحديد الحلقة من بيانات المصدر — جرّب لاحقًا أو افتح قائمة ديما تون المستقلة.',
+  source_unavailable: 'تعذّر جلب روابط التشغيل من المصدر — جرّب لاحقًا. لا يتوفر بديل مطابق لهذه الحلقة في الطلب الحالي.',
+  no_sources: 'لا توجد روابط تشغيل متاحة في الطلب الحالي، ولا نسخة احتياطية مطابقة لهذه الحلقة.',
+  secondary_unavailable: 'لم يوفّر المصدر البديل رابط تشغيل حاليًا — جرّب لاحقًا أو اختر مصدرًا آخر.',
+};
+function streamJson(body) {
+  return new Response(JSON.stringify(body), { headers: {
+    'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS,
+  } });
+}
+function playbackUnavailable(reason, origin) {
+  const code = Object.hasOwn(PLAYBACK_MESSAGES, reason) ? reason : 'no_sources';
+  return new Response(JSON.stringify({ streams: [{ name: 'ℹ️ حالة التشغيل',
+    title: PLAYBACK_MESSAGES[code], externalUrl: `${origin}/playback-help?reason=${code}` }],
+    diagnostics: { reason: code } }), { headers: {
+      'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS,
+    } });
+}
+
 async function handleRequest(url, req, ctx) {
   _ctx = ctx || _ctx;
   let path = url.pathname;
@@ -1150,6 +1194,14 @@ async function handleRequest(url, req, ctx) {
   if (path.endsWith('.json')) path = path.slice(0, -5);
 
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  if (path === '/playback-help') {
+    const reason = url.searchParams.get('reason');
+    const message = Object.hasOwn(PLAYBACK_MESSAGES, reason) ? PLAYBACK_MESSAGES[reason] : PLAYBACK_MESSAGES.no_sources;
+    return new Response(`<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>حالة التشغيل</title></head><body><h1>حالة التشغيل</h1><p>${message}</p><p>هذه رسالة توضيحية وليست رابط فيديو. جرّب مصدرًا آخر من قائمة الحلقة أو قائمة ديما تون المستقلة. التبديل بين المصادر يدوي، وتوفر الفيديو ليس مضمونًا.</p></body></html>`, { headers: {
+      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...CORS_HEADERS,
+    } });
+  }
   if (path === '/logo.svg' || path === '/logo.png') {
     return new Response(LOGO_SVG, { headers: { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400', ...CORS_HEADERS } });
   }
@@ -1244,8 +1296,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       if (type !== 'series') return notFound();
       const q = normTitle(extras.search || '');
       const skip = Math.max(0, Number.parseInt(extras.skip, 10) || 0);
-      const entries = dimaEntries().filter((s) => !q || normTitle(s.n).includes(q))
-        .sort((a, b) => byTitleAr(a.n, b.n));
+      const entries = dimaEntries().filter((s) => !q || normTitle(s.n).includes(q) || normTitle(dimaName(s)).includes(q))
+        .sort((a, b) => byTitleAr(dimaName(a), dimaName(b)));
       return json({ metas: entries.slice(skip, skip + 100).map((s) => dimaCard(s, url.origin)) });
     }
 
@@ -1593,7 +1645,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     const ck = 'meta:' + type + ':' + slug + ':' + requestedMetaId;
     const hit = _cache.get(ck);
     if (hit && Date.now() - hit.t < 30 * 60 * 1000) return json(hit.v);
-    const meta = type === 'series' ? await getSeriesMeta(slug) : type === 'movie' ? await getMovieMeta(slug) : null;
+    const meta = type === 'series' ? await streamSeriesMeta(slug) : type === 'movie' ? await getMovieMeta(slug) : null;
     if (!meta) return notFound();
     const responseMetaId = /^(?:tt\d+|tmdb:\d+)$/.test(requestedMetaId) ? requestedMetaId : publicId(slug);
     meta.id = responseMetaId;
@@ -1655,7 +1707,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       }).filter(Boolean);
       out = { meta };
     }
-    _cache.set(ck, { t: Date.now(), v: out });
+    // Empty transient metadata must not poison the detail screen for 30 minutes.
+    if (type === 'movie' || out.meta.videos?.length) _cache.set(ck, { t: Date.now(), v: out });
     return json(out);
   }
 
@@ -1664,12 +1717,17 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     const m = /^\/stream\/([^/]+)\/([^/]+)$/.exec(path);
     if (!m) return notFound();
     const type = m[1];
+    const metaRequests = new Map();
+    const seriesMeta = key => {
+      if (!metaRequests.has(key)) metaRequests.set(key, streamSeriesMeta(key));
+      return metaRequests.get(key);
+    };
     // A linked work may arrive as IMDb or TMDB, with an optional season/episode tail.
     let streamId = decodeURIComponent(m[2]);
     const ext = /^(?:tt\d+|tmdb:\d+)(?::(\d+):(\d+))?$/.exec(streamId);
     if (ext) {
       const local = externalKeyArg(streamId, type);
-      if (!local) return json({ streams: [] });
+      if (!local) return streamJson({ streams: [] });
       const k = local.split(':')[0];
       if (/^jc/.test(k)) {
         streamId = k + (ext[1] ? ':' + ext[1] + ':' + ext[2] : '');
@@ -1679,7 +1737,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         const hit = ext[1]
           ? await resolveEpisodeId(k, Number(ext[1]), Number(ext[2]))
           : await firstEpisodeId(k);
-        if (!hit || !hit.epId) return json({ streams: [] });
+        if (!hit || !hit.epId) return playbackUnavailable('metadata_unavailable', url.origin);
         streamId = 'stardima:' + hit.slug + ':' + hit.epId;
       }
     }
@@ -1687,7 +1745,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       if (type !== 'series') return notFound();
       const match = /^(dimatoon-[^:]+):(\d+):(\d+)$/.exec(streamId);
       const s = match && dimaFind(match[1]);
-      return json({ streams: s ? dimaIndependentStreams(s, Number(match[2]), Number(match[3])) : [] });
+      return streamJson({ streams: s ? dimaIndependentStreams(s, Number(match[2]), Number(match[3])) : [] });
     }
     const jcs = jcResolve(streamId);
     if (jcs) {
@@ -1695,41 +1753,41 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         const it = jcMovieOf(jcs.id);
         if (it) {
           const fresh = await jcUrlForMovie(it.id);
-          if (!fresh) return json({ streams: [] });
-          return json({ streams: jcStreams(fresh, url.origin, it.title, 'jcartoon') });
+          if (!fresh) return playbackUnavailable('secondary_unavailable', url.origin);
+          return streamJson({ streams: jcStreams(fresh, url.origin, it.title, 'jcartoon') });
         }
         const alt = jcSeriesOf(jcs.id);            // it may be a series listed as a film
         if (!alt) return notFound();
         const ep0 = jcPickEpisode(alt, []);
         const fresh0 = ep0 ? await jcUrlForEpisode(ep0[0]) : null;
-        if (!fresh0) return json({ streams: [] });
-        return json({ streams: jcStreams(fresh0, url.origin, alt.title, 'jcartoon') });
+        if (!fresh0) return playbackUnavailable('secondary_unavailable', url.origin);
+        return streamJson({ streams: jcStreams(fresh0, url.origin, alt.title, 'jcartoon') });
       }
       const it = jcSeriesOf(jcs.id);
       if (!it) return notFound();
       const ep = jcPickEpisode(it, jcs.tail);
-      if (!ep) return json({ streams: [] });
+      if (!ep) return streamJson({ streams: [] });
       const fresh = await jcUrlForEpisode(ep[0]);
-      if (!fresh) return json({ streams: [] });
-      return json({ streams: jcStreams(fresh, url.origin, 'الحلقة ' + (ep[1] || ''), 'jcartoon') });
+      if (!fresh) return playbackUnavailable('secondary_unavailable', url.origin);
+      return streamJson({ streams: jcStreams(fresh, url.origin, 'الحلقة ' + (ep[1] || ''), 'jcartoon') });
     }
     const raw = streamId.replace(/^stardima:/, '');
     if (type !== 'series' && type !== 'movie') return notFound();
     const parts = raw.split(':');
     const epId = parts.length >= 2 && /^\d+$/.test(parts[parts.length - 1]) ? parts[parts.length - 1] : null;
     const slug = epId ? parts.slice(0, -1).join(':') : parts[0];
-    if (!epId && !slug) return json({ streams: [] });
+    if (!epId && !slug) return streamJson({ streams: [] });
 
     // Series with no episode chosen: fall back to the first one.
     let useEpId = epId;
     if (!useEpId && type === 'series') {
       try {
-        const mm = await getSeriesMeta(slug);
+        const mm = await seriesMeta(slug);
         const v = (mm && mm.videos) || [];
         if (v.length) useEpId = v[0].episodeId || String(v[0].id).split(':').pop();
       } catch (e) { /* none */ }
     }
-    if (type === 'series' && !useEpId) return json({ streams: [] });
+    if (type === 'series' && !useEpId) return playbackUnavailable('metadata_unavailable', url.origin);
 
     // Which uploads of this work exist? (dubbed / subbed / uncut …)
     const fam = familyOf(slug);
@@ -1738,7 +1796,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     let playbackSeason = 1, playbackEpisode = 1;
     if (type === 'series') {
       try {
-        const mm = await getSeriesMeta(slug);
+        const mm = await seriesMeta(slug);
         const vv = ((mm && mm.videos) || []).find((x) => String(x.episodeId || String(x.id).split(':').pop()) === String(useEpId));
         if (vv) { playbackSeason = Number(vv.season) || 1; playbackEpisode = Number(vv.episode) || 1; }
       } catch (e) { /* retain safe defaults */ }
@@ -1768,8 +1826,10 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       targets.push({ memberSlug: slug, label: langLabel(slug, itemTitle), epId: useEpId || null });
     }
 
-    // Same work also lives on jcartoon at 1080p? Put that copy first — better wins.
+    // Resolve secondary copies concurrently; never let them delay primary discovery.
     const jcFirst = [];
+    const jcDeadline = Date.now() + 2500;
+    const jcTask = (async () => {
     try {
       const movieHit = type === 'movie' ? jcMapMovie(slug) : null;
       if (movieHit) {
@@ -1783,7 +1843,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         let epNo = null;
         if (jcS) {
           try {
-            const mm = await getSeriesMeta(slug);
+            const mm = await seriesMeta(slug);
             const v = ((mm && mm.videos) || []).find((x) => String(x.episodeId || String(x.id).split(':').pop()) === String(useEpId));
             if (v) epNo = v.episode || null;
           } catch (e) { /* fall through */ }
@@ -1793,7 +1853,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         let fuzzyOk = true;
         if (jcS && seriesHit.how && seriesHit.how.indexOf('fuzzy') === 0) {
           try {
-            const mm2 = await getSeriesMeta(slug);
+            const mm2 = await seriesMeta(slug);
             const ours = ((mm2 && mm2.videos) || []).length;
             const theirs = (jcS.episodes || []).length;
             fuzzyOk = ours > 0 && theirs > 0 && Math.abs(ours - theirs) <= 1;
@@ -1806,36 +1866,48 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         }
       }
     } catch (e) { /* jcartoon down → Stardima streams still answer */ }
+    })();
 
     const origin = url.origin;
     const collected = [];
-    for (const t of targets) {
+    let sourceUnavailable = false;
+    const targetRows = await mapLimit(targets, 4, async (t) => {
+      const rows = [];
       const ck = t.epId ? 'servers:' + t.epId : 'movieServers:' + t.memberSlug;
       let list = null;
       const hit = _cache.get(ck);
       if (hit && Date.now() - hit.t < 10 * 60 * 1000) list = hit.v;
       if (!list) {
         let result;
-        try { result = t.epId ? await getServers(t.epId) : await getMovieServers(t.memberSlug); }
-        catch (e) { result = null; }
+        try {
+          let discovery = _streamServerFlights.get(ck);
+          if (!discovery && _streamServerFlights.size < 100) {
+            discovery = withTimeout(t.epId ? getServers(t.epId) : getMovieServers(t.memberSlug), 5000, null)
+              .finally(() => _streamServerFlights.delete(ck));
+            _streamServerFlights.set(ck, discovery);
+          }
+          result = discovery ? await discovery : null;
+          if (!result) sourceUnavailable = true;
+        }
+        catch (e) { result = null; sourceUnavailable = true; }
         if (result && result.blocked) {
           const msg = result.reason === 'login_required' ? 'يتطلب تسجيل الدخول' : 'يتطلب عضوية VIP';
-          collected.push({ name: NAME, title: msg, externalUrl: BASE + '/membership' });
-          continue;
+          rows.push({ name: NAME, title: msg, externalUrl: BASE + '/membership' });
+          return rows;
         }
         // nothing to play and nothing hidden: the source is still encoding this one,
         // so say that instead of showing an empty list and looking broken
         if (result && !(result.servers || []).length && result.pending) {
-          collected.push({ name: NAME, title: 'قيد المعالجة عند المصدر — ما نزلت روابطه بعد، جرّبه لاحقًا', externalUrl: result.watch_url || BASE + '/' });
-          continue;
+          rows.push({ name: NAME, title: 'قيد المعالجة عند المصدر — ما نزلت روابطه بعد، جرّبه لاحقًا', externalUrl: result.watch_url || BASE + '/' });
+          return rows;
         }
-        list = await orderServers((result && result.servers) || [], {
-          maxProbe: 5,
-          verifyBudget: 6000, // wait for the real answer: resolve + first bytes
-          waitUntil: (pr) => { try { _ctx && _ctx.waitUntil(pr); } catch (e) { /* no ctx */ } },
-        });
+        list = (result && result.servers) || [];
         if (list.length) _cache.set(ck, { t: Date.now(), v: list });
       }
+      list = await orderServers(list, {
+        maxProbe: 4, verifyBudget: 1200,
+        waitUntil: pr => { try { ctx && ctx.waitUntil(pr); } catch (e) { /* no ctx */ } },
+      });
       const qh = qOf(t.memberSlug); // the measured ceiling for this copy of the work
       const failed = [];
       let shownHere = 0;
@@ -1872,7 +1944,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
             requestHeaders.Referer = resolved.referer;
             try { requestHeaders.Origin = new URL(resolved.referer).origin; } catch (e) { /* optional */ }
           }
-          collected.push({
+          rows.push({
             name: baseName + ' · مباشر',
             title: baseTitle + ' · تشغيل فوري بدون بروكسي',
             url: resolved.url,
@@ -1885,11 +1957,11 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           });
         }
         // Kept as a clearly-labelled fallback for clients/hosts which ignore proxyHeaders.
-        collected.push({
+        rows.push({
           name: baseName + ' · سحابي',
           title: baseTitle + ' · عبر السحابة (Cloudflare)',
           url: `${origin}/proxy/embed?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
-          behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv) + '|cloud', filename: episodeFilename(srv) },
+          behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
         });
         shownHere++;
       }
@@ -1899,34 +1971,33 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       if (!shownHere && failed.length) {
         const srv = failed[0];
         const marks = qh && /uqload|strema\.top/i.test((srv.name || '') + ' ' + (srv.embedUrl || '')) ? ' · ' + arabicNum(qh) + 'p' : '';
-        collected.push({
+        rows.push({
           name: srv.name + marks,
           title: 'ما جاوب في الفحص السريع — قد يشتغل عند التشغيل',
           url: `${origin}/proxy/embed?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
           behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
         });
       }
-    }
+      return rows;
+    });
+    for (const rows of targetRows) collected.push(...rows);
     // Lifeboat: a plain MP4 the device can fetch itself, when this work has one.
     let direct = [];
     try {
       if (type === 'series') {
         let epNo = null, season = 1;
-        const mm = await getSeriesMeta(slug);
+        const mm = await seriesMeta(slug);
         const v = ((mm && mm.videos) || []).find((x) => String(x.episodeId || String(x.id).split(':').pop()) === String(useEpId));
         if (v) { epNo = v.episode || null; season = v.season || 1; }
-        if (epNo == null) {
-          const all = (mm && mm.videos) || [];
-          const at = all.findIndex((x) => String(x.episodeId || String(x.id).split(':').pop()) === String(useEpId));
-          if (at >= 0) epNo = at + 1;
-        }
         if (epNo != null) direct = dimaStreams(slug, season, epNo);
       }
     } catch (e) { /* no direct copy for this one */ }
+    await withTimeout(jcTask, Math.max(0, jcDeadline - Date.now()), undefined);
     const directFast = collected.filter((s) => (s.name || '').includes('مباشر'));
     const cloudFallback = collected.filter((s) => !(s.name || '').includes('مباشر'));
-    const finalStreams = [...jcFirst, ...directFast, ...direct, ...cloudFallback];
-    return json({ streams: finalStreams });
+    const finalStreams = [...directFast, ...cloudFallback, ...jcFirst, ...direct];
+    if (!finalStreams.length) return playbackUnavailable(sourceUnavailable ? 'source_unavailable' : 'no_sources', url.origin);
+    return streamJson({ streams: finalStreams });
   }
 
 
@@ -1934,8 +2005,10 @@ const ALLOWED_TARGET_DOMAINS = [
   'stardima.com',
   'stardima.net',
   'cartoon.com.im',
+  'stardima.com.im',
   'hyperwatching.com',
   'strema.top',
+  'iimag.top', // current source wrapper (inner target is validated separately)
   'savefiles.org',
   'jcartoon.top',
   'themoviedb.org',
@@ -1946,7 +2019,7 @@ const ALLOWED_TARGET_DOMAINS = [
   // uqload
   'uqload.to', 'uqload.co', 'uqload.io', 'uqload.ws', 'uqload.vc', 'uqload.is', 'uqload.com',
   // mixdrop
-  'mixdrop.co', 'mixdrop.to', 'mixdrop.sx', 'mixdrop.is', 'mixdrop.bz', 'mixdrop.ch', 'mixdrop.ms', 'mixdrop.gl',
+  'mixdrop.top', 'mxdrop.click', 'mxcontent.net', 'mixdrop.co', 'mixdrop.to', 'mixdrop.sx', 'mixdrop.is', 'mixdrop.bz', 'mixdrop.ch', 'mixdrop.ms', 'mixdrop.gl',
   // goodstream
   'goodstream.one', 'goodstream.co',
   // streamwish / streamhg / hgcloud
@@ -1974,7 +2047,7 @@ function isPermittedHost(targetUrlOrHostname) {
   if (path === '/proxy/embed') {
     const embedUrl = unb64url(url.searchParams.get('u') || '');
     if (!embedUrl) return textResponse('missing embed', 400);
-    if (!isPermittedHost(embedUrl)) return textResponse('forbidden embed domain', 403);
+    if (!isPermittedHost(embedUrl) || !isPermittedHost(unwrapEmbed(embedUrl))) return textResponse('forbidden embed domain', 403);
     const origin = url.origin;
     let lastStatus = 0;
     // Hosts refuse in bursts: hammering them four times in the same second never
@@ -2075,7 +2148,7 @@ function isPermittedHost(targetUrlOrHostname) {
     try {
       const target = decodeURIComponent(path.slice(9));
       if (!/^https?:\/\//.test(target)) return new Response('bad', { status: 400, headers: CORS_HEADERS });
-      if (!isPermittedHost(target)) return new Response('forbidden target domain', { status: 403, headers: CORS_HEADERS });
+      if (!isPermittedHost(target) || !isPermittedHost(unwrapEmbed(target))) return new Response('forbidden target domain', { status: 403, headers: CORS_HEADERS });
       const out = await resolveHost(target);
       return json({ url: target, ...out });
     } catch (e) {
@@ -2098,7 +2171,6 @@ module.exports = {
   async fetch(req, env, ctx) {
     _env = env || _env;
     try {
-      maybeSelfCheck(ctx);
       return await handleRequest(new URL(req.url), req, ctx);
     } catch (e) {
       console.error('[worker-fetch] uncaught exception:', req.url, (e && e.stack) || (e && e.message) || e);

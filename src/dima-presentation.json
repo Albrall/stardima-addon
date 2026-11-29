@@ -1,0 +1,108 @@
+{
+  "note": "Display/artwork aliases only. Never use these aliases to approve playback mappings or renumber episodes. Group labels reflect source directories, not verified broadcast seasons.",
+  "items": {
+    "ultimate-spider-man-part-1": {
+      "name": "ألتيميت سبايدرمان"
+    },
+    "astroganger": {
+      "name": "غزاة من الفضاء جونكر"
+    },
+    "trollhunters-part-1": {
+      "name": "صائد الغيلان"
+    },
+    "spongebob-part-12": {
+      "name": "سبونج بوب — مجموعة الجزء 12",
+      "artworkTitle": "سبونج بوب سكوير بانتس"
+    },
+    "spongebob-part-11": {
+      "name": "سبونج بوب — مجموعة الجزء 11",
+      "artworkTitle": "سبونج بوب سكوير بانتس"
+    },
+    "spongebob-part-9": {
+      "name": "سبونج بوب — مجموعة الجزء 9",
+      "artworkTitle": "سبونج بوب سكوير بانتس"
+    },
+    "spongebob-part-8": {
+      "name": "سبونج بوب — مجموعة الجزء 8",
+      "artworkTitle": "سبونج بوب سكوير بانتس"
+    },
+    "spongebob-part-5": {
+      "name": "سبونج بوب — مجموعة الجزء 5",
+      "artworkTitle": "سبونج بوب سكوير بانتس"
+    },
+    "detective-conan-part-9": {
+      "name": "المحقق كونان — مجموعة الجزء 9",
+      "artworkTitle": "المحقق كونان"
+    },
+    "detective-conan-part-8": {
+      "name": "المحقق كونان — مجموعة الجزء 8",
+      "artworkTitle": "المحقق كونان"
+    },
+    "detective-conan-part-5": {
+      "name": "المحقق كونان — مجموعة الجزء 5",
+      "artworkTitle": "المحقق كونان"
+    },
+    "ninja-turtles-part-5": {
+      "name": "سلاحف النينجا — مجموعة الجزء 5",
+      "artworkTitle": "سلاحف النينجا"
+    },
+    "miraculous-tales-part-5": {
+      "name": "ميراكولوس — مجموعة الجزء 5",
+      "artworkTitle": "ميراكيولوس الدعسوقة و القط الأسود"
+    },
+    "the-patrick-star-show-part-1": {
+      "name": "عرض بسيط نجم"
+    },
+    "fadi-the-milkman": {
+      "name": "فادي بائع الحليب"
+    },
+    "captain-majid-part-1": {
+      "name": "الكابتن ماجد"
+    },
+    "hunter-x-hunter": {
+      "name": "هنتر × هنتر"
+    },
+    "hey-arnold": {
+      "name": "هيا أرنولد"
+    },
+    "lady-oscar": {
+      "name": "ليدي أوسكار"
+    },
+    "adventures-of-mowgli": {
+      "name": "ماوكلي فتى الأدغال"
+    },
+    "story-in-my-bag": {
+      "name": "في جعبتي حكاية"
+    },
+    "the-secret-garden": {
+      "name": "الحديقة السرية"
+    },
+    "the-white-whale": {
+      "name": "الحوت الأبيض"
+    },
+    "legend-of-tarazan": {
+      "name": "أسطورة طرزان"
+    },
+    "danger-mouse-1": {
+      "name": "فأر الخطر"
+    },
+    "spongebob-part-2": {
+      "artworkTitle": "سبونج بوب سكوير بانتس"
+    },
+    "tokyo-ghoul": {
+      "artworkTitle": "غول طوكيو"
+    },
+    "grendizer": {
+      "artworkTitle": "مغامرات الفضاء - جريندايزر"
+    },
+    "jimmy-neutron": {
+      "artworkTitle": "جيمي نيوترون الفتى العبقري"
+    },
+    "hilda-part-1": {
+      "artworkTitle": "هيلدا"
+    },
+    "miraculous-tales-part-1": {
+      "artworkTitle": "ميراكيولوس الدعسوقة و القط الأسود"
+    }
+  }
+}
