@@ -78,9 +78,11 @@ try {
   if (!manifest.catalogs?.some(c => c.id === 'dimatoon')) throw new Error('Dima shelf missing');
   await check('dimatoon-digimon-adventure-part-1', 'dima');
   await check('dimatoon-football-heroes-part-1', 'dima');
+  await check('dimanative-20', 'dima-native');
+  await check('dimanative-219', 'dima-native');
   await check('stardima:video-98', 'primary');
 } catch (e) { report.error = e.message; }
-report.ok = !report.error && report.samples.length === 3 && report.samples.every(s => s.ok);
+report.ok = !report.error && report.samples.length === 5 && report.samples.every(s => s.ok);
 // Never save or log signed playback URLs or proxy headers.
 writeFileSync('playback-smoke-report.json', JSON.stringify(report, null, 2) + '\n');
 console.log(report.ok ? 'PASS: sampled media, seeking and next-episode hints' : 'FAIL: inspect playback-smoke-report.json');

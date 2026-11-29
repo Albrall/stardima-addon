@@ -869,6 +869,20 @@ function dimaUnifiedCards(origin) {
 function addDimaCards(metas, origin, query) {
   const q = normTitle(query || '');
   const ids = new Set(metas.map(m => m.id));
+  if (q) {
+    // A mapped source alias must find its primary card even when that title is
+    // different; do not reintroduce a duplicate just to make search work.
+    for (const [slug, index] of Object.entries((INDEX.dima || {}).playbackMap || {})) {
+      const s = ((INDEX.dima || {}).series || [])[index];
+      if (!s || ![s.n, dimaName(s)].some(n => normTitle(n).includes(q))) continue;
+      const ps = primarySlug(slug), id = publicId(ps);
+      if (ids.has(id)) continue;
+      const it = ((INDEX.series || {}).items || []).find(it => it[0] === ps);
+      if (!it) continue;
+      ids.add(id);
+      metas.push({ id, type: 'series', name: it[1], poster: decodePoster(it[2]) || undefined });
+    }
+  }
   for (const card of dimaUnifiedCards(origin)) {
     if (ids.has(card.id) || (q && !normTitle(card.name).includes(q))) continue;
     ids.add(card.id); metas.push(card);
