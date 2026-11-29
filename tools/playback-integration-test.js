@@ -78,7 +78,7 @@ test('Hyperwatching discovery is concurrent, stable and skips pending uploads', 
 });
 
 function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false } = {}) {
-  let metaCalls = 0, active = 0, peak = 0;
+  let metaCalls = 0, serverCalls = 0, active = 0, peak = 0;
   const family = { sec: 'series', members: [{ slug: 'show', label: 'مدبلج' }, { slug: 'copy', label: 'نسخة أخرى' }] };
   const index = {
     series: { items: [['show', 'مسلسل الاختبار', '', '2000'], ['copy', 'مسلسل الاختبار', '', '2000']] },
@@ -103,7 +103,7 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false } =
       } };
       if (name === './lib/resolver') return {
         getServers: async ep => {
-          active++; peak = Math.max(peak, active); await delay(10); active--;
+          serverCalls++; active++; peak = Math.max(peak, active); await delay(10); active--;
           if (status === 'offline') throw new Error('network error');
           if (status === 'empty') return { servers: [] };
           if (status === 'blocked') return { blocked: true, reason: 'login_required' };
@@ -125,7 +125,7 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false } =
     assert.equal(response.status, 200, await response.clone().text());
     return response.json();
   };
-  return { request, stats: () => ({ metaCalls, peak }) };
+  return { request, stats: () => ({ metaCalls, serverCalls, peak }) };
 }
 
 test('Full stream route parallelizes editions, preserves source priority and next-episode hints', async () => {
@@ -189,4 +189,16 @@ test('Empty transient metadata is retried instead of being cached on the detail 
   const retry = await request('/meta/series/stardima:show.json');
   assert.equal(retry.meta.videos.length, 2);
   assert.equal(stats().metaCalls, 2);
+});
+
+
+test('Simultaneous stream requests share metadata and server discovery', async () => {
+  const { request, stats } = routerFixture();
+  const replies = await Promise.all([
+    request('/stream/series/stardima:show:101.json'),
+    request('/stream/series/stardima:show:101.json'),
+  ]);
+  assert.equal(stats().metaCalls, 1);
+  assert.equal(stats().serverCalls, 2, 'Discover each of the two editions once, not once per viewer');
+  assert.deepEqual(replies[0], replies[1]);
 });

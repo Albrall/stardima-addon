@@ -407,6 +407,7 @@ function keyOfEpisode(primary, slug, epId) {
 // Raw metadata is shared safely across requests, but callers receive clones because
 // /meta rewrites IDs and enriches the object. Never cache a failed/partial timeout.
 const _streamMetaFlights = new Map();
+const _streamServerFlights = new Map();
 async function streamSeriesMeta(slug) {
   const key = 'rawSeries:' + slug;
   const hit = _cache.get(key);
@@ -1886,7 +1887,13 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       if (!list) {
         let result;
         try {
-          result = await withTimeout(t.epId ? getServers(t.epId) : getMovieServers(t.memberSlug), 5000, null);
+          let discovery = _streamServerFlights.get(ck);
+          if (!discovery && _streamServerFlights.size < 100) {
+            discovery = withTimeout(t.epId ? getServers(t.epId) : getMovieServers(t.memberSlug), 5000, null)
+              .finally(() => _streamServerFlights.delete(ck));
+            _streamServerFlights.set(ck, discovery);
+          }
+          result = discovery ? await discovery : null;
           if (!result) sourceUnavailable = true;
         }
         catch (e) { result = null; sourceUnavailable = true; }

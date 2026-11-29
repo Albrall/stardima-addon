@@ -26,6 +26,9 @@ async function check(id, source) {
       row.metadataAttempts = attempt + 1;
       const { data } = await get('/meta/series/' + encodeURIComponent(id) + '.json');
       videos = data.meta?.videos || [];
+      row.metadataTitle = data.meta?.name;
+      row.metadataFields = Object.keys(data.meta || data);
+      row.metadataEpisodeCount = videos.length;
       if (videos.length >= 2) break;
       if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 1000));
     }
