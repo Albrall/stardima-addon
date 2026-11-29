@@ -1,3 +1,4 @@
+const { mapLimit } = require('./async-tools');
 // Stardima site client: catalog scraping, show meta, seasons, episodes,
 // and episode stream-link lookup. All endpoints reverse-engineered from the
 // site's own frontend (Laravel + Inertia).
@@ -47,20 +48,21 @@ function ajaxHeaders(referer) {
 // the addon work on Render etc. with NO environment configuration.
 const WORKER_FALLBACK = (process.env.STARDIMA_RELAY || 'https://stardima-proxy.ingots-18joist.workers.dev').replace(/\/+$/, '');
 
-async function smartFetch(path, headers) {
+async function smartFetch(path, headers, signal) {
+  const requestSignal = () => signal ? AbortSignal.any([signal, AbortSignal.timeout(7000)]) : AbortSignal.timeout(7000);
   // Accept both relative paths and absolute URLs — callers pass `${BASE}/...`
   // in a few places, and blindly prepending BASE produced a doubled URL that
   // failed silently (new-arrivals merge, health check).
   const target = /^https?:\/\//i.test(path) ? path : BASE + path;
   const rel = target.startsWith(BASE) ? target.slice(BASE.length) : path;
   let res;
-  try { res = await fetch(target, { headers }); }
+  try { res = await fetch(target, { headers, signal: requestSignal() }); }
   catch (e) { res = null; }
   if (res && res.ok) return res;
   const blocked = !res || res.status === 403 || res.status === 429 || res.status === 503;
-  if (blocked && WORKER_FALLBACK) {
+  if (blocked && WORKER_FALLBACK && !signal?.aborted) {
     try {
-      const r2 = await fetch(WORKER_FALLBACK + rel, { headers });
+      const r2 = await fetch(WORKER_FALLBACK + rel, { headers, signal: requestSignal() });
       if (r2.ok) return r2;
     } catch (e) { /* fall through to original error */ }
   }
@@ -68,13 +70,13 @@ async function smartFetch(path, headers) {
   return res;
 }
 
-async function getJson(path, referer) {
-  const res = await smartFetch(path, ajaxHeaders(referer));
+async function getJson(path, referer, signal) {
+  const res = await smartFetch(path, ajaxHeaders(referer), signal);
   if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + path);
   return res.json();
 }
-async function getHtml(path, referer) {
-  const res = await smartFetch(path, htmlHeaders(referer));
+async function getHtml(path, referer, signal) {
+  const res = await smartFetch(path, htmlHeaders(referer), signal);
   if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + path);
   return res.text();
 }
@@ -320,8 +322,8 @@ async function searchCatalog(query) {
 // ---- META (series) ----
 // show page -> title/desc/poster + first episode play link
 // player page -> season ids -> /series/season/{id} -> episodes
-async function getSeriesMeta(slug) {
-  const showHtml = await getHtml('/tvshow/' + slug);
+async function getSeriesMeta(slug, { signal } = {}) {
+  const showHtml = await getHtml('/tvshow/' + slug, undefined, signal);
   const title = metaContent(showHtml, 'og:title') || decodeEntities((showHtml.match(/<title>([^<]*)<\/title>/) || [])[1] || '') || slug;
   const description = metaContent(showHtml, 'og:description') || metaContent(showHtml, 'description') || '';
   let poster = metaContent(showHtml, 'og:image');
@@ -343,7 +345,7 @@ async function getSeriesMeta(slug) {
   if (!firstEpId) return meta;
 
   // player page holds the season dropdown
-  const playerHtml = await getHtml('/tvshow/' + slug + '/play/' + firstEpId, BASE + '/tvshow/' + slug);
+  const playerHtml = await getHtml('/tvshow/' + slug + '/play/' + firstEpId, BASE + '/tvshow/' + slug, signal);
   const seasons = [];
   const seasonRe = /data-season-id="(\d+)"[^>]*data-season-number="([^"]*)"/gi;
   let sm;
@@ -355,28 +357,21 @@ async function getSeriesMeta(slug) {
   for (const s of seasons) { if (!sSeen.has(s.id)) { sSeen.add(s.id); uniq.push(s); } }
   meta.seasonIds = uniq.map((s) => s.id);
 
-  // fetch episodes for each season
-  let seasonNum = 1;
-  for (const s of uniq) {
+  // Fetch seasons in bounded parallel batches, retaining the source's order.
+  const seasonVideos = await mapLimit(uniq, 4, async (s, index) => {
     let epData;
-    try { epData = await getJson('/series/season/' + s.id + '?X-Requested-With=XMLHttpRequest', BASE + '/tvshow/' + slug + '/play/' + firstEpId); }
-    catch (e) { seasonNum++; continue; }
+    try { epData = await getJson('/series/season/' + s.id + '?X-Requested-With=XMLHttpRequest', BASE + '/tvshow/' + slug + '/play/' + firstEpId, signal); }
+    catch (e) { if (signal?.aborted) throw e; return []; }
     const eps = (epData && epData.episodes) || [];
-    // try to read a real season number from the label
     const numMatch = (s.label || '').match(/(\d+)/);
-    const sNum = numMatch ? parseInt(numMatch[1], 10) : seasonNum;
-    for (const ep of eps) {
-      meta.videos.push({
-        id: 'series:' + slug + ':' + ep.id,
-        title: decodeEntities(ep.title || ('الحلقة ' + ep.episode_number)),
-        season: sNum,
-        episode: ep.episode_number,
-        episodeId: ep.id,
-        slug,
-      });
-    }
-    seasonNum++;
-  }
+    const sNum = numMatch ? parseInt(numMatch[1], 10) : index + 1;
+    return eps.map(ep => ({
+      id: 'series:' + slug + ':' + ep.id,
+      title: decodeEntities(ep.title || ('الحلقة ' + ep.episode_number)),
+      season: sNum, episode: ep.episode_number, episodeId: ep.id, slug,
+    }));
+  });
+  meta.videos = seasonVideos.flat();
   return meta;
 }
 

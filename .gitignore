@@ -12,3 +12,5 @@ src/meta-state.json
 src/meta-tmdb-state.json
 src/meta-tmdb.json
 .deno-upload/
+
+playback-smoke-report.json

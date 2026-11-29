@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const ROOT = __dirname;
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, '..', 'package.json'), 'utf8'));
-const FILES = ['worker-router.js', 'lib/stardima.js', 'lib/resolver.js', 'lib/hosts.js', 'lib/unpacker.js'];
+const FILES = ['worker-router.js', 'lib/stardima.js', 'lib/resolver.js', 'lib/hosts.js', 'lib/unpacker.js', 'lib/media-probe.js', 'lib/async-tools.js'];
 
 function idOf(fromId, req) {
   const dir = path.dirname(fromId);
@@ -82,12 +82,14 @@ for (const keys of Object.values(tmdbGroups)) {
   for (const k of keys) if (k !== keep) delete tmdbByKey[k];
 }
 const tmdbPacked = Object.entries(tmdbByKey).map(([k, v]) => k + '=' + v).join(',');
+const dimaPresentation = require('./dima-presentation.json').items;
+const dimaAudit = dima ? require('./lib/dima-audit').auditDima(dima, idx) : null;
 const indexLiteral = JSON.stringify({ built: idx.built, series: idx.series, movies: idx.movies, genres: genres && { labels: genres.labels, items: genres.items }, ourGenres: ourGenres && { labels: ourGenres.labels, items: ourGenres.items },
                     families: families && { families: families.families, memberOf: families.memberOf, epMap: families.epMap, lang: families.lang },
                     jcartoon: jcartoon && { series: jcartoon.series, movies: jcartoon.movies, built: jcartoon.built, map: jcMap || {}, smap: jcSmap || {} },
                     quality: quality && { measured: quality.measured, items: quality.items },
                     ratings: ratings && { measured: ratings.measured, items: ratings.items },
-                    dima: dima && { base: dima.base, series: dima.series, map: dima.map } });
+                    dima: dima && { base: dima.base, series: dima.series, map: dima.map, playbackMap: dimaAudit.playbackMap, presentation: dimaPresentation } });
 function prep(f) {
   let code = fs.readFileSync(path.join(ROOT, f), 'utf8');
   if (f === 'worker-router.js') {
