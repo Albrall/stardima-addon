@@ -78,8 +78,8 @@ try {
   if (!manifest.catalogs?.some(c => c.id === 'dimatoon')) throw new Error('Dima shelf missing');
   await check('dimatoon-digimon-adventure-part-1', 'dima');
   await check('dimatoon-football-heroes-part-1', 'dima');
-  await check('dimanative-20', 'dima-native');
-  await check('dimanative-219', 'dima-native');
+  await check('dimanative-22', 'dima-native');
+  await check('dimanative-196', 'dima-native');
   await check('stardima:video-98', 'primary');
 } catch (e) { report.error = e.message; }
 report.ok = !report.error && report.samples.length === 5 && report.samples.every(s => s.ok);
