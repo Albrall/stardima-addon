@@ -12,6 +12,7 @@ on:
         options:
           - zaman
           - jeel
+          - zaman-server
         default: zaman
       inspect_zamantv:
         description: 'Read-only browser diagnostics; no deployment'
@@ -39,9 +40,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Unsigned original-source server probe
+        if: inputs.inspect_site == 'zaman-server'
+        run: node tools/probe-zamantv-server.cjs
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.inspect_site == 'zaman-server'
+        with:
+          name: zamantv-server-report
+          path: zamantv-server-report.json
       - run: npm install --no-save --package-lock=false playwright
+        if: inputs.inspect_site != 'zaman-server'
       - run: npx playwright install --with-deps chromium
+        if: inputs.inspect_site != 'zaman-server'
       - run: node tools/inspect-zamantv.cjs
+        if: inputs.inspect_site != 'zaman-server'
         env:
           INSPECT_SITE: ${{ inputs.inspect_site }}
   test-and-deploy:
