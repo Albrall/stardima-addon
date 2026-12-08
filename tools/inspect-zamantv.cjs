@@ -16,7 +16,9 @@ const clean = raw => { try { const u = new URL(raw); return u.origin + u.pathnam
  try {
   await page.goto('https://drtoysjo.com/zamantv/', { waitUntil: 'domcontentloaded', timeout: 60000 });
   console.log('::notice title=PAGE::', JSON.stringify({ title: await page.title(), url: clean(page.url()) }));
+  console.log('::notice title=VISIBLE_TEXT::', JSON.stringify((await page.locator('body').innerText()).slice(0,4500)));
   console.log('::notice title=BUTTONS::', JSON.stringify(await page.locator('button').evaluateAll(bs => bs.map(b => ({ id:b.id, text:b.innerText.slice(0,80), label:b.getAttribute('aria-label') })))));
+  console.log('::notice title=VISIBLE_ACTIONS::', JSON.stringify(await page.locator('button:visible,a:visible,input:visible').evaluateAll(bs=>bs.map(b=>({tag:b.tagName,id:b.id,text:b.innerText?.slice(0,120),type:b.type})))));
   const power = page.locator('#tv-btn-power');
   if (await power.count()) await power.click({force:true});
   await page.waitForTimeout(20000);
@@ -25,7 +27,7 @@ const clean = raw => { try { const u = new URL(raw); return u.origin + u.pathnam
   }
   await state('after-power');
   for (const id of ['btn-spacepower','btn-arteenz','btn-mbc3','btn-spacetoon']) {
-   const b = page.locator('#'+id); if (!(await b.count())) continue;
+   const b = page.locator('#'+id); if (!(await b.count()) || !(await b.isVisible())) continue;
    await b.click({force:true}); await page.waitForTimeout(10000); await state(id);
   }
   console.log('::notice title=NETWORK::', JSON.stringify(requests));
