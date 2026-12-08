@@ -6,6 +6,13 @@ on:
       - main
   workflow_dispatch:
     inputs:
+      inspect_site:
+        description: 'Public player to inspect'
+        type: choice
+        options:
+          - zaman
+          - jeel
+        default: zaman
       inspect_zamantv:
         description: 'Read-only browser diagnostics; no deployment'
         type: boolean
@@ -35,6 +42,8 @@ jobs:
       - run: npm install --no-save --package-lock=false playwright
       - run: npx playwright install --with-deps chromium
       - run: node tools/inspect-zamantv.cjs
+        env:
+          INSPECT_SITE: ${{ inputs.inspect_site }}
   test-and-deploy:
     if: github.event_name != 'workflow_dispatch' || !inputs.inspect_zamantv
     runs-on: ubuntu-latest
