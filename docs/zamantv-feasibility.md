@@ -67,3 +67,25 @@ have not been tested by this Node probe. The reported 403s are not enough to
 assert a subscription requirement or impossibility of integration. Original site
 access from the user's browser works. No production change or new playable
 channel has been deployed.
+
+## Cloudflare egress and ordinary fresh-visit test
+
+Evidence: https://github.com/Albrall/stardima-addon/actions/runs/47978233249
+Temporary Worker: `krtoonzaman-source-probe`, distinct from production/test add-ons.
+
+- Direct Cloudflare fetches of live.php and both source lists: HTTP 403.
+- Ordinary fresh homepage request: HTTP 200, no detected verification-page marker;
+  ordinary Set-Cookie values received. Cookie values remained transient and were
+  forwarded only to the same fixed source origin; no user cookies, clearance
+  cookies or values from uploaded HTML were used.
+- Retried all three source endpoints using those ordinary homepage cookies:
+  all HTTP 403 again. No redirects were followed and no protected values emitted.
+- `accessPassed: false`; native media, renewal, synchronization and transitions
+  remain untested. A successful homepage is not successful playback access.
+- Temporary diagnostic Worker deployment, invocation, sanitized report upload
+  and deletion all succeeded. Production deployment job was skipped.
+
+This tests HTTP homepage session initialization, not JavaScript execution in a
+Cloudflare browser. The exact authorization/session rule remains unknown; do not
+claim every legitimate integration route is impossible. Simple Worker proxying
+and homepage-cookie initialization did not solve access in this experiment.
