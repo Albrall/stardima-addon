@@ -192,8 +192,9 @@ test('Dima standalone shelf works with all upstream requests offline', async () 
     const digimonMeta = await request(`/meta/series/${digimon.id}.json`);
     assert.equal(digimonMeta.meta.poster, digimon.poster, 'Detail and catalog artwork agree');
     const second = await request('/catalog/series/dimatoon/skip=100.json');
-    assert.equal(second.metas.length, dima.series.length - 100);
-    assert.equal(new Set([...first.metas, ...second.metas].map(x => x.id)).size, dima.series.length);
+    const native = require('../src/dima-library.json').works.filter(w => !w.legacy && w.episodes.some(e => e[2])).length;
+    assert.equal(second.metas.length, dima.series.length + native - 100);
+    assert.equal(new Set([...first.metas, ...second.metas].map(x => x.id)).size, dima.series.length + native);
     const source = dima.series.find(s => s.parts.some(p => p.p > 1));
     const id = 'dimatoon-' + source.parts[0].f;
     const { meta } = await request(`/meta/series/${id}.json`);
@@ -385,5 +386,62 @@ test('Primary client uses the canonical source and rejects blank HTTP-200 metada
   globalThis.fetch = async () => new Response('<html><body>temporarily unavailable</body></html>');
   try {
     await assert.rejects(stardima.getSeriesMeta('test'), /invalid source metadata page/);
+  } finally { globalThis.fetch = original; }
+});
+
+test('Native Dima census uses taxonomy ownership and excludes ambiguous/blank media without guessing', () => {
+  const { createLibrary, mediaUrl, episodeNumber } = require('../src/lib/dima-library.js');
+  assert.equal(mediaUrl('<source src="https://cdn.example/blank.mp4">'), null);
+  assert.equal(mediaUrl('<source src="https://cdn.example/video.mp4?a=1&amp;b=2">'), 'https://cdn.example/video.mp4?a=1&b=2');
+  assert.equal(episodeNumber('المسلسل الحلقة ١٢'), 12);
+  assert.equal(episodeNumber('مقدمة المسلسل'), null);
+  const episode = (id, n, cartoon = [10], media = 'https://cdn.example/' + id + '.mp4') => ({ id, cartoon,
+    title: { rendered: 'عنوان لا علاقة له بالمجموعة الحلقة ' + n }, content: { rendered: '<source src="' + media + '">' } });
+  const { library, summary, exclusions } = createLibrary([{ id: 10, name: 'اسم المصدر', count: 4 }], [
+    episode(1, 1), episode(2, 2), episode(3, 2), episode(4, 3, [10], 'https://cdn.example/blank.mp4'), episode(5, 1, [999]),
+  ], 'test');
+  assert.deepEqual(library.works[0].episodes.map(e => [e[0], e[1], e[2]]), [[1, 1, 1], [4, 3, 0]]);
+  assert.deepEqual(library.works[0].episodes[0][3], 'https://cdn.example/1.mp4');
+  assert.equal(summary.unmatchedEpisodes, 1);
+  assert.equal(summary.groupsWithDuplicateNumbers, 1);
+  assert.deepEqual(exclusions.duplicates[0].episodes, [2, 3]);
+});
+
+test('Unified catalog/search includes native Dima and keeps stable legacy routes while offline', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const library = require('../src/dima-library.json');
+  const legacy = require('../src/dima.json');
+  const audit = require('../src/lib/dima-audit.js').auditDima(legacy, require('../src/catalog-index.min.json'));
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('offline'); };
+  const get = async (route, ua = '') => {
+    const r = await worker.fetch(new Request('https://addon.example' + route, { headers: { 'user-agent': ua } }), {}, { waitUntil() {} });
+    assert.equal(r.status, 200, route);
+    return r.json();
+  };
+  try {
+    const { metas } = await get('/catalog/series/stardima-all.json', 'Nuvio');
+    assert.equal(new Set(metas.map(m => m.id)).size, metas.length);
+    const w = library.works.find(w => !w.legacy && w.episodes.some(e => e[2] && e[3]));
+    assert.ok(w, 'Census must include actual URLs for new groups');
+    const id = 'dimanative-' + w.id;
+    assert.ok(metas.some(m => m.id === id));
+    const search = await get('/catalog/series/stardima-all/search=' + encodeURIComponent(w.name) + '.json');
+    assert.ok(search.metas.some(m => m.id === id));
+    const { meta } = await get('/meta/series/' + id + '.json');
+    assert.equal(meta.videos.length, w.episodes.filter(e => e[2]).length);
+    const streams = await get('/stream/series/' + meta.videos[0].id + '.json');
+    assert.equal(streams.streams[0].url, w.episodes.find(e => e[1] === meta.videos[0].episode)[3]);
+    assert.equal(streams.streams[0].behaviorHints.bingeGroup, id);
+    assert.deepEqual((await get('/stream/series/' + id + ':2:1.json')).streams, []);
+    assert.deepEqual((await get('/stream/series/' + id + ':1:99999.json')).streams, []);
+    for (const i of new Set(Object.values(audit.playbackMap))) {
+      const key = 'dimatoon-' + legacy.series[i].parts[0].f;
+      assert.ok(!metas.some(m => m.id === key), 'Existing mapped backup must not duplicate its primary card');
+      assert.ok((await get('/meta/series/' + key + '.json')).meta.videos.length, 'Old ID stays available');
+    }
+    for (const w of library.works.filter(w => w.legacy)) {
+      assert.ok(!metas.some(m => m.id === 'dimanative-' + w.id), 'URL-proven legacy group must not duplicate its existing card');
+    }
   } finally { globalThis.fetch = original; }
 });

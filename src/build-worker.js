@@ -89,6 +89,7 @@ const indexLiteral = JSON.stringify({ built: idx.built, series: idx.series, movi
                     jcartoon: jcartoon && { series: jcartoon.series, movies: jcartoon.movies, built: jcartoon.built, map: jcMap || {}, smap: jcSmap || {} },
                     quality: quality && { measured: quality.measured, items: quality.items },
                     ratings: ratings && { measured: ratings.measured, items: ratings.items },
+                    dimaLibrary: require('./dima-library.json'),
                     dima: dima && { base: dima.base, series: dima.series, map: dima.map, playbackMap: dimaAudit.playbackMap, presentation: dimaPresentation } });
 function prep(f) {
   let code = fs.readFileSync(path.join(ROOT, f), 'utf8');
