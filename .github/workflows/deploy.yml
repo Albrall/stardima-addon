@@ -13,6 +13,7 @@ on:
           - zaman
           - jeel
           - zaman-server
+          - zaman-cloudflare
         default: zaman
       inspect_zamantv:
         description: 'Read-only browser diagnostics; no deployment'
@@ -40,6 +41,36 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Deploy isolated temporary source probe
+        if: inputs.inspect_site == 'zaman-cloudflare'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          command: deploy --config tools/zamantv-probe.wrangler.toml
+          apiToken: ${{ secrets.CF_API_TOKEN2 || secrets.CF_API_TOKEN }}
+          accountId: ${{ secrets.CF_ACCOUNT_ID2 || secrets.CF_ACCOUNT_ID }}
+      - name: Request diagnostics from Cloudflare egress
+        if: inputs.inspect_site == 'zaman-cloudflare'
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const r = await fetch('https://krtoonzaman-source-probe.albranmaze7.workers.dev/probe', { signal: AbortSignal.timeout(150000) });
+          if (!r.ok) throw new Error('Diagnostic Worker HTTP ' + r.status);
+          const report = await r.json();
+          fs.writeFileSync('zamantv-cloudflare-report.json', JSON.stringify(report, null, 2));
+          console.log('::notice title=Cloudflare source access::' + JSON.stringify(report));
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.inspect_site == 'zaman-cloudflare'
+        with:
+          name: zamantv-cloudflare-report
+          path: zamantv-cloudflare-report.json
+      - name: Remove temporary diagnostic Worker
+        if: always() && inputs.inspect_site == 'zaman-cloudflare'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          command: delete --config tools/zamantv-probe.wrangler.toml --force
+          apiToken: ${{ secrets.CF_API_TOKEN2 || secrets.CF_API_TOKEN }}
+          accountId: ${{ secrets.CF_ACCOUNT_ID2 || secrets.CF_ACCOUNT_ID }}
       - name: Unsigned original-source server probe
         if: inputs.inspect_site == 'zaman-server'
         run: node tools/probe-zamantv-server.cjs
@@ -49,11 +80,11 @@ jobs:
           name: zamantv-server-report
           path: zamantv-server-report.json
       - run: npm install --no-save --package-lock=false playwright
-        if: inputs.inspect_site != 'zaman-server'
+        if: inputs.inspect_site != 'zaman-server' && inputs.inspect_site != 'zaman-cloudflare'
       - run: npx playwright install --with-deps chromium
-        if: inputs.inspect_site != 'zaman-server'
+        if: inputs.inspect_site != 'zaman-server' && inputs.inspect_site != 'zaman-cloudflare'
       - run: node tools/inspect-zamantv.cjs
-        if: inputs.inspect_site != 'zaman-server'
+        if: inputs.inspect_site != 'zaman-server' && inputs.inspect_site != 'zaman-cloudflare'
         env:
           INSPECT_SITE: ${{ inputs.inspect_site }}
   test-and-deploy:
