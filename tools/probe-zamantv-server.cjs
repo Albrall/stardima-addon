@@ -43,14 +43,15 @@ async function bytes(raw, relay, offset) {
  try {
   const guide=await json('live.php');
   report.scheduleAccessible=!!guide&&Number.isFinite(guide.time)&&!!guide.channels;
-  if (report.scheduleAccessible) {
-   report.channelNames=Object.keys(guide.channels);
+  {
+   if (report.scheduleAccessible) report.channelNames=Object.keys(guide.channels);
    for (const channel of ['spacetoon','spacepower']) {
     const sample={channel,ok:false};report.samples.push(sample);
     const list=await json(`data/local-${channel}.json`);
     if (!list || !Array.isArray(list.videos)) {sample.reason='source_list_unavailable';continue;}
     sample.entries=list.videos.length;
     sample.hasExpiry=Number.isFinite(list.expiresAt);
+    if (!report.scheduleAccessible) {sample.reason='schedule_unavailable';continue;}
     const slot=(guide.channels[channel]||[]).find(s=>s.start<=guide.time&&s.end>guide.time);
     if (!slot) {sample.reason='no_current_slot';continue;}
     const item=list.videos.find(v=>v.number===slot.number);
