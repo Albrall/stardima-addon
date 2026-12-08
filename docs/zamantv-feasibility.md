@@ -35,3 +35,35 @@ The optional `inspect_zamantv` manual workflow runs only diagnostics and skips t
 existing deployment job. Its script logs sanitized URL origins/paths, not query
 strings, cookies or headers. These diagnostic changes are on the working branch,
 not merged into production.
+
+## Unsigned server-access gate after source-code inspection
+
+The user-supplied player source established the actual local-mode architecture:
+server-timed slots from live.php, source lists in data/local-CHANNEL.json,
+matching by video number, seeking to (server time - slot start)/1000, periodic
+resynchronization and preloaded next-file transitions. This is not a single
+continuous live URL. No uploaded tokens/session values were used or committed.
+
+A fresh Node server probe on the external runner, without cookies or browser
+session data, tested the known public endpoints independently. Evidence:
+https://github.com/Albrall/stardima-addon/actions/runs/47977872764
+
+| Endpoint | HTTP | Body type | Usable source data |
+|---|---:|---|---|
+| live.php | 403 | HTML | no |
+| data/local-spacetoon.json | 403 | JSON | no |
+| data/local-spacepower.json | 403 | JSON | no |
+
+`accessPassed` is false. The green diagnostic job only indicates the report was
+successfully collected, not that access/playback passed. Report contains no media
+URLs or credentials. Media-byte, seeking, URL-renewal, synchronized packaging and
+client-transition gates were **not reached**. It would be misleading to build a
+working-channel claim using the user's temporary signed URLs instead.
+
+This establishes denial from the tested GitHub runner, not denial from every
+hosting provider or proof of the underlying authorization rule. In particular,
+Cloudflare Worker egress and an authorized normal-browser session initialization
+have not been tested by this Node probe. The reported 403s are not enough to
+assert a subscription requirement or impossibility of integration. Original site
+access from the user's browser works. No production change or new playable
+channel has been deployed.
