@@ -4,7 +4,7 @@
 // search the unpacked + raw HTML for an HLS (.m3u8) or progressive (.mp4) URL.
 
 const { unpackAll } = require('./unpacker');
-const { fetchAllowed } = require('./safe-fetch');
+const { fetchAllowed, readResponseText } = require('./safe-fetch');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
@@ -78,7 +78,10 @@ async function submitForm(pageUrl, html, ms = 15000) {
       body,
     }, ms);
     if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
-    return { html: await fetched.response.text(), url: fetched.url };
+    return {
+      html: await readResponseText(fetched.response, { maxBytes: 2 * 1024 * 1024, deadline: fetched.deadline }),
+      url: fetched.url,
+    };
   } catch (e) { return null; }
 }
 
@@ -132,7 +135,7 @@ async function resolveHostInner(embedUrl, depth) {
       headers: { 'User-Agent': UA, 'Referer': 'https://v2.hyperwatching.com/', 'Accept-Language': 'en-US,en;q=0.9' },
     }, 12000);
     if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
-    html = await fetched.response.text();
+    html = await readResponseText(fetched.response, { maxBytes: 2 * 1024 * 1024, deadline: fetched.deadline });
     effective = fetched.url;
   } catch (e) { return null; }
 

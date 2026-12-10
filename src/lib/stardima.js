@@ -1,4 +1,5 @@
 const { mapLimit } = require('./async-tools');
+const { readResponseText, readResponseJson } = require('./safe-fetch');
 // Stardima site client: catalog scraping, show meta, seasons, episodes,
 // and episode stream-link lookup. All endpoints reverse-engineered from the
 // site's own frontend (Laravel + Inertia).
@@ -73,12 +74,12 @@ async function smartFetch(path, headers, signal) {
 async function getJson(path, referer, signal) {
   const res = await smartFetch(path, ajaxHeaders(referer), signal);
   if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + path);
-  return res.json();
+  return readResponseJson(res, { maxBytes: 2 * 1024 * 1024, timeoutMs: 7000 });
 }
 async function getHtml(path, referer, signal) {
   const res = await smartFetch(path, htmlHeaders(referer), signal);
   if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + path);
-  return res.text();
+  return readResponseText(res, { maxBytes: 2 * 1024 * 1024, timeoutMs: 7000 });
 }
 
 function decodeEntities(s) {
@@ -283,16 +284,16 @@ async function getCatalog({ search, type, skip, limit } = {}) {
 }
 
 // Search via the site's JSON search endpoint.
-async function searchCatalog(query) {
+async function searchCatalog(query, signal) {
   const q = encodeURIComponent(query);
   // The search endpoint is paginated (per_page ~12); query the newest pages for recent
   // additions without firing up to 10 sequential HTTP requests that stall TV clients.
-  const first = await getJson('/search?query=' + q);
+  const first = await getJson('/search?query=' + q, undefined, signal);
   const lastPage = Math.min(((first && first.pagination && first.pagination.last_page) || 1), 2);
   let vids = ((first && first.videos) || []).slice();
   for (let p = 2; p <= lastPage; p++) {
     try {
-      const j = await getJson('/search?query=' + q + '&page=' + p);
+      const j = await getJson('/search?query=' + q + '&page=' + p, undefined, signal);
       const more = (j && j.videos) || [];
       if (!more.length) break;
       vids = vids.concat(more);

@@ -87,6 +87,23 @@ test('Safe fetch revalidates every redirect and applies browser-style POST downg
   await assert.rejects(aborted, /request aborted/);
 });
 
+test('Bounded response readers reject oversized and stalled upstream bodies', async () => {
+  assert.deepEqual(await safeFetch.readResponseJson(new Response('{"ok":true}'), { maxBytes: 32 }), { ok: true });
+
+  const oversized = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(9)); controller.close(); },
+  }));
+  await assert.rejects(safeFetch.readResponseText(oversized, { maxBytes: 8 }), /body too large/);
+
+  let cancelled = false;
+  const stalled = new Response(new ReadableStream({
+    pull() { return new Promise(() => {}); },
+    cancel() { cancelled = true; },
+  }));
+  await assert.rejects(safeFetch.readResponseText(stalled, { timeoutMs: 20 }), /deadline exceeded/);
+  assert.equal(cancelled, true, 'A timed-out upstream body must be cancelled');
+});
+
 test('Embed-page resolution accepts allowlisted redirects and blocks redirects to arbitrary hosts', async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
@@ -520,21 +537,47 @@ test('Deep diagnostics are private and the authorised alert-test path remains us
     }
     assert.equal(calls, 0, 'Unauthorised diagnostic requests must not trigger network work');
 
-    globalThis.fetch = async input => {
+    globalThis.fetch = async (input, options = {}) => {
       calls++;
       const url = String(input);
+      assert.equal(options.redirect, 'manual', 'GitHub requests must not follow token-bearing redirects');
+      assert.equal(new Headers(options.headers).get('authorization'), 'Bearer local-gh-token');
       if (url.includes('/issues?state=open&labels=alert')) return new Response('[]', { status: 200 });
       if (url === 'https://api.github.com/repos/Albrall/stardima-addon/issues') {
         return new Response(JSON.stringify({ number: 17, html_url: 'https://github.com/Albrall/stardima-addon/issues/17' }), { status: 201 });
       }
       throw new Error('Unexpected mocked URL ' + url);
     };
-    const response = await worker.fetch(new Request('https://addon.example/alert-test', {
+    const authorizedRequest = () => worker.fetch(new Request('https://addon.example/alert-test', {
       headers: { authorization: 'Bearer local-test-token' },
     }), { DIAGNOSTICS_TOKEN: 'local-test-token', ALERT_GH_TOKEN: 'local-gh-token' }, { waitUntil() {} });
+    const response = await authorizedRequest();
     assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.equal((await response.json()).sent, true);
     assert.equal(calls, 2);
+
+    calls = 0;
+    globalThis.fetch = async (input, options = {}) => {
+      calls++;
+      const url = String(input);
+      assert.equal(options.redirect, 'manual');
+      assert.equal(new Headers(options.headers).get('authorization'), 'Bearer local-gh-token');
+      if (url.includes('/issues?state=open&labels=alert')) {
+        return new Response(JSON.stringify([{ number: 18, comments_url: 'https://attacker.example/steal-token' }]), { status: 200 });
+      }
+      if (url === 'https://api.github.com/repos/Albrall/stardima-addon/issues/18/comments') {
+        return new Response('{}', { status: 201 });
+      }
+      throw new Error('Unexpected mocked URL ' + url);
+    };
+    assert.equal((await (await authorizedRequest()).json()).sent, true);
+    assert.equal(calls, 2, 'Comment URL is rebuilt on api.github.com; response comments_url is ignored');
+
+    globalThis.fetch = async () => new Response('{"videos":[]}', { status: 200 });
+    const health = await worker.fetch(new Request('https://addon.example/health'), {}, { waitUntil() {} });
+    assert.equal(health.status, 200);
+    assert.equal(health.headers.get('cache-control'), 'no-store', 'Health responses should not be cached as stale status');
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -568,31 +611,121 @@ test('Manifest responds from its saved index while upstream requests are stalled
   }
 });
 
-test('Nuvio chunked catalog mode covers the same works in smaller pages', async () => {
+test('Catalog search stays responsive and keeps local matches when the source stalls', async () => {
+  const mod = await import('file://' + path.join(__dirname, '../worker-addon.js') + '?search-budget-test');
+  const worker = mod.default || mod;
+  const originalFetch = globalThis.fetch;
+  let aborted = false;
+  globalThis.fetch = (_input, options = {}) => new Promise((resolve, reject) => {
+    if (options.signal?.aborted) { aborted = true; reject(new Error('aborted')); return; }
+    options.signal?.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); }, { once: true });
+  });
+  const started = Date.now();
+  try {
+    const response = await worker.fetch(new Request(
+      'https://addon.example/catalog/series/stardima/search=' + encodeURIComponent('المحقق كونان') + '.json',
+    ), {}, { waitUntil() {} });
+    assert.equal(response.status, 200);
+    assert.ok(Date.now() - started < 3000, 'Search must fit Nuvio\'s documented response target');
+    assert.equal(aborted, true, 'A stalled upstream search is cancelled after the budget');
+    const result = await response.json();
+    assert.ok(result.metas.some(meta => meta.name.includes('المحقق كونان')),
+      'The embedded index must still answer while the live source is stalled');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Nuvio paging follows skip/pageSize and never depends on User-Agent', async () => {
   const mod = await import('file://' + path.join(__dirname, '../worker-addon.js') + '?nuvio-chunk-test');
   const worker = mod.default || mod;
   const originalFetch = globalThis.fetch;
   const background = [];
   globalThis.fetch = async () => new Response('unavailable', { status: 503 });
   const ctx = { waitUntil: p => background.push(p) };
-  const headers = { 'user-agent': 'Nuvio/1.0' };
+  const nuvioHeaders = { 'user-agent': 'Nuvio/1.0' };
+  const get = async (route, headers = nuvioHeaders) => {
+    const response = await worker.fetch(new Request('https://addon.example' + route, { headers }), {}, ctx);
+    assert.equal(response.status, 200, route);
+    assert.equal(response.headers.get('access-control-allow-origin'), '*', `${route} must be CORS-accessible`);
+    return (await response.json()).metas;
+  };
   try {
-    const fullResponse = await worker.fetch(new Request('https://addon.example/catalog/series/stardima.json', { headers }), {}, ctx);
-    const full = (await fullResponse.json()).metas;
-    const manifestResponse = await worker.fetch(new Request('https://addon.example/manifest.json?mode=chunked', { headers }), {}, ctx);
+    const manifestResponse = await worker.fetch(new Request('https://addon.example/manifest.json', { headers: nuvioHeaders }), {}, ctx);
+    assert.equal(manifestResponse.status, 200);
+    assert.equal(manifestResponse.headers.get('access-control-allow-origin'), '*', 'Manifest must be CORS-accessible');
     const manifest = await manifestResponse.json();
-    const chunkIds = manifest.catalogs.map(c => c.id).filter(id => /^stardima-s\d+$/.test(id));
+    const preflight = await worker.fetch(new Request('https://addon.example/manifest.json', { method: 'OPTIONS' }), {}, ctx);
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), '*', 'Preflight response must allow Nuvio clients');
+    assert.ok(manifest.catalogs.every(c => c.pageSize === 100), 'Single-mode catalogs declare the server page size');
+
+    const plainFirst = await get('/catalog/series/stardima.json', {});
+    const nuvioFirst = await get('/catalog/series/stardima.json', nuvioHeaders);
+    assert.equal(plainFirst.length, 100);
+    assert.deepEqual(nuvioFirst.map(x => x.id), plainFirst.map(x => x.id), 'UA must not change page contents');
+
+    const singlePages = [];
+    let skip = 0;
+    while (true) {
+      const route = skip === 0 ? '/catalog/series/stardima.json' : `/catalog/series/stardima/skip=${skip}.json`;
+      const rows = await get(route);
+      if (!rows.length) break;
+      singlePages.push(...rows);
+      skip += rows.length; // Nuvio advances by the number actually returned
+      assert.ok(skip <= 10000, 'Pagination must terminate');
+    }
+    const singleIds = singlePages.map(x => x.id);
+    assert.equal(new Set(singleIds).size, singleIds.length, 'Single-mode pages do not overlap');
+    assert.ok(singleIds.length > 1000, 'Nuvio can page through the whole single-mode catalog');
+
+    const searchPrefix = '/catalog/series/stardima/search=' + encodeURIComponent('المحقق كونان');
+    const searchFirst = await get(searchPrefix + '.json');
+    const searchNext = await get(searchPrefix + '&skip=' + searchFirst.length + '.json');
+    assert.ok(searchFirst.length <= 100);
+    assert.deepEqual(searchNext, [], 'Search pagination must return an empty next page, not repeat the first results');
+    const daily = await get('/catalog/series/stardima-daily.json');
+    assert.equal(daily.length, 20);
+    assert.deepEqual(await get('/catalog/series/stardima-daily/skip=20.json'), [],
+      'Short daily shelves must stop paginating instead of repeating items');
+    assert.deepEqual(await get('/catalog/series/stardima-daily/skip=-1.json'), daily,
+      'Negative offsets must clamp to the first page rather than selecting from the end');
+
+    const dimaPages = [];
+    let dimaSkip = 0;
+    while (true) {
+      const route = dimaSkip === 0 ? '/catalog/series/dimatoon.json' : `/catalog/series/dimatoon/skip=${dimaSkip}.json`;
+      const rows = await get(route);
+      if (!rows.length) break;
+      assert.ok(rows.length <= 100, 'The standalone Dima catalog respects its advertised page size');
+      dimaPages.push(...rows);
+      dimaSkip += rows.length;
+      assert.ok(dimaSkip <= 1000, 'Standalone Dima pagination must terminate');
+    }
+    assert.equal(new Set(dimaPages.map(x => x.id)).size, dimaPages.length,
+      'Standalone Dima pages must not overlap');
+
+    const chunkManifest = await (await worker.fetch(new Request('https://addon.example/manifest.json?mode=chunked', { headers: nuvioHeaders }), {}, ctx)).json();
+    const chunkIds = chunkManifest.catalogs.map(c => c.id).filter(id => /^stardima-s\d+$/.test(id));
     assert.ok(chunkIds.length > 1);
+    for (const catalog of chunkManifest.catalogs.filter(c => /^stardima-[sm]\d+$/.test(c.id))) {
+      assert.equal(catalog.pageSize, 450, `${catalog.id} declares its chunk size`);
+    }
 
     const chunked = [];
     for (const id of chunkIds) {
-      const response = await worker.fetch(new Request(`https://addon.example/catalog/series/${id}.json?mode=chunked`, { headers }), {}, ctx);
-      assert.equal(response.status, 200);
-      const rows = (await response.json()).metas;
-      assert.ok(rows.length <= 450, `${id} must stay within the chunk limit`);
-      chunked.push(...rows);
+      let chunkSkip = 0;
+      while (true) {
+        const route = chunkSkip === 0
+          ? `/catalog/series/${id}.json?mode=chunked`
+          : `/catalog/series/${id}/skip=${chunkSkip}.json?mode=chunked`;
+        const rows = await get(route);
+        if (!rows.length) break;
+        assert.ok(rows.length <= 450, `${id} must stay within the chunk limit`);
+        chunked.push(...rows);
+        chunkSkip += rows.length;
+        assert.ok(chunkSkip <= 900, `${id} pagination must terminate`);
+      }
     }
-    const fullIds = full.map(x => x.id).sort();
+    const fullIds = singleIds.slice().sort();
     const chunkedIds = chunked.map(x => x.id).sort();
     assert.equal(new Set(chunkedIds).size, chunkedIds.length, 'Chunked pages must not overlap');
     assert.deepEqual(chunkedIds, fullIds, 'Chunked mode must preserve full catalog coverage');
@@ -617,6 +750,7 @@ test('Catalog Pagination, Skip Support, and Cartoon Network Shelf', async () => 
   for (const c of manifest.catalogs) {
     const hasSkip = c.extra && c.extra.some(e => e.name === 'skip');
     assert.ok(hasSkip, `Catalog ${c.id} must declare skip in extra for Stremio pagination`);
+    assert.equal(c.pageSize, 100, `Single-mode catalog ${c.id} declares its actual page size for Nuvio`);
   }
 
   // 2. Cartoon Network shelf contains Kids Next Door
@@ -887,7 +1021,17 @@ test('Unified catalog/search includes native Dima and keeps stable legacy routes
     return r.json();
   };
   try {
-    const { metas } = await get('/catalog/series/stardima-all.json', 'Nuvio');
+    const metas = [];
+    let catalogSkip = 0;
+    while (true) {
+      const route = catalogSkip === 0 ? '/catalog/series/stardima-all.json'
+        : `/catalog/series/stardima-all/skip=${catalogSkip}.json`;
+      const { metas: page } = await get(route, 'Nuvio');
+      if (!page.length) break;
+      metas.push(...page);
+      catalogSkip += page.length;
+      assert.ok(catalogSkip <= 10000, 'Unified catalog pagination must terminate');
+    }
     assert.equal(new Set(metas.map(m => m.id)).size, metas.length);
     const w = library.works.find(w => !w.legacy && w.episodes.some(e => e[2] && e[3]));
     assert.ok(w, 'Census must include actual URLs for new groups');

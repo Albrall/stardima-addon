@@ -8,7 +8,7 @@
 const stardima = require('./stardima');
 const { probeMedia } = require('./media-probe');
 const { withTimeout, mapLimit } = require('./async-tools');
-const { fetchAllowed, isAllowedProxyUrl } = require('./safe-fetch');
+const { fetchAllowed, isAllowedProxyUrl, readResponseText, readResponseJson } = require('./safe-fetch');
 const { resolveHost, unwrapEmbed, UA } = require('./hosts');
 
 function decodeEntities(s) {
@@ -40,7 +40,7 @@ async function getHyperwatchingServers(watchUrl) {
       headers: { 'User-Agent': UA, 'Referer': stardima.BASE + '/', 'Accept-Language': 'en-US,en;q=0.9' },
     }, 6000);
     if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return { servers: [], pending: 0 };
-    html = await fetched.response.text();
+    html = await readResponseText(fetched.response, { maxBytes: 2 * 1024 * 1024, deadline: fetched.deadline });
     baseUrl = fetched.url;
   } catch (e) { return { servers: [], pending: 0 }; }
   const props = extractInertiaProps(html);
@@ -61,7 +61,7 @@ async function getHyperwatchingServers(watchUrl) {
         headers: { 'User-Agent': UA, 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'Referer': baseUrl },
       }, 4000);
       if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
-      const data = await fetched.response.json();
+      const data = await readResponseJson(fetched.response, { maxBytes: 256 * 1024, deadline: fetched.deadline });
       const embedUrl = data && data.watch_url ? decodeEntities(data.watch_url) : '';
       return isAllowedProxyUrl(embedUrl)
         ? { name: s.name || ('server ' + s.server_id), embedUrl, is_vip: !!s.is_vip }

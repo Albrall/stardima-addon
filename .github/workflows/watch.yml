@@ -2,6 +2,9 @@ name: Health watch (every 6h)
 
 # Watches the live add-on AND the upstream site. A failing run makes GitHub email
 # the repository owner, which is the alert channel.
+permissions:
+  contents: read
+
 on:
   schedule:
     - cron: '17 */6 * * *'
