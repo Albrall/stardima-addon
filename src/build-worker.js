@@ -1,10 +1,16 @@
 // Bundles libs + worker-router.js into ONE Cloudflare Worker module (ESM),
-// injecting the embedded alphabetical catalog index.
-// Output: ../stardima-deploy/worker-addon.js
+// injecting the embedded catalog index and the add-on logo asset.
+// Output: ../worker-addon.js
 const fs = require('fs');
 const path = require('path');
 const ROOT = __dirname;
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, '..', 'package.json'), 'utf8'));
+const logoPath = path.join(ROOT, '..', 'assets', 'addon-logo.png');
+const logoBytes = fs.readFileSync(logoPath);
+if (logoBytes.length < 8 || !logoBytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+  throw new Error('assets/addon-logo.png is not a valid PNG');
+}
+const logoBase64 = logoBytes.toString('base64');
 const FILES = ['worker-router.js', 'lib/stardima.js', 'lib/resolver.js', 'lib/hosts.js', 'lib/unpacker.js', 'lib/media-probe.js', 'lib/async-tools.js', 'lib/safe-fetch.js'];
 
 function idOf(fromId, req) {
@@ -97,6 +103,8 @@ function prep(f) {
   let code = fs.readFileSync(path.join(ROOT, f), 'utf8');
   if (f === 'worker-router.js') {
     code = code.replace(/const VERSION = '[^']+';/, `const VERSION = ${JSON.stringify(pkg.version)};`);
+    if (!code.includes("/*__LOGO_PNG__*/''")) throw new Error('logo placeholder missing in worker-router.js');
+    code = code.replace("/*__LOGO_PNG__*/''", JSON.stringify(logoBase64));
     if (!code.includes('/*__INDEX__*/{}')) throw new Error('index placeholder missing in worker-router.js');
     code = code.replace('/*__INDEX__*/{}', indexLiteral);
     if (!code.includes("/*__IDS__*/''")) throw new Error('ids placeholder missing in worker-router.js');
