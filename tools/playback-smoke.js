@@ -7,6 +7,9 @@ const require = createRequire(import.meta.url);
 const { probeMedia } = require('../src/lib/media-probe.js');
 const base = (process.env.ADDON_URL || '').replace(/\/$/, '');
 if (!/^https?:\/\//.test(base)) throw new Error('Set ADDON_URL to the instance being validated');
+// Direct Dima backups use this CDN rather than the Worker proxy's allowlist.
+// Keep it explicit so the smoke probe can test those URLs without widening the addon proxy.
+const allowedHosts = [new URL(base).hostname, 'site.word.tn'];
 const report = { checkedAt: new Date().toISOString(), addon: base, samples: [], limitations: [
   'Media bytes and byte seeking only; no decoder/device playback test.',
   'Does not verify dub, edition, or full episode content.',
@@ -42,14 +45,14 @@ async function check(id, source) {
     let tested = null;
     for (const s of streams.slice(0, 3)) {
       const headers = s.behaviorHints?.proxyHeaders?.request || {};
-      if (await probeMedia(s.url, { headers, timeout: 10000 })) { tested = s; break; }
+      if (await probeMedia(s.url, { headers, timeout: 10000, allowedHosts })) { tested = s; break; }
     }
     if (!tested) throw new Error('No sampled stream returned recognized media bytes');
     row.mediaBytes = true; row.streamName = tested.name;
     if (source === 'primary') {
       const cloud = streams.find(s => s.url.startsWith(base + '/proxy/embed?'));
       if (cloud) {
-        row.cloudMediaBytes = await probeMedia(cloud.url, { timeout: 15000 });
+        row.cloudMediaBytes = await probeMedia(cloud.url, { timeout: 15000, allowedHosts });
         if (!row.cloudMediaBytes) throw new Error('Primary cloud alternative did not return media bytes');
       }
     }

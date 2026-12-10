@@ -7,11 +7,20 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const require = createRequire(import.meta.url);
+const fs = require('node:fs');
+const os = require('node:os');
+const vm = require('node:vm');
 const pkg = require('../package.json');
 
 const stardima = require('../src/lib/stardima.js');
 const hosts = require('../src/lib/hosts.js');
 const unpacker = require('../src/lib/unpacker.js');
+const { LruCache } = require('../src/lib/async-tools.js');
+const safeFetch = require('../src/lib/safe-fetch.js');
+const catalogBuilder = require('../src/build-index.js');
+const paginatedScan = require('../src/lib/paginated-scan.js');
+const genreBuilder = require('../src/build-genres.js');
+const familyBuilder = require('../src/build-families.js');
 
 test('Arabic Title Normalization (normTitle)', () => {
   assert.equal(stardima.normTitle('أَبْطَالُ الدِّيجِيتَالِ'), 'ابطال الديجيتال');
@@ -19,6 +28,324 @@ test('Arabic Title Normalization (normTitle)', () => {
   assert.equal(stardima.normTitle('مُغَامَرَاتٌ شَيِّقَةٌ'), 'مغامرات شيقه');
   assert.equal(stardima.normTitle('إِلَى الأَبَدِ'), 'الي الابد');
   assert.equal(stardima.normTitle('  سبيستون  '), 'سبيستون');
+  assert.equal(stardima.normTitle('كابتن تسوباسا ١٩٨٣'), stardima.normTitle('كابتن تسوباسا 1983'));
+  assert.equal(stardima.normTitle('كابتن تسوباسا ۱۹۸۳'), stardima.normTitle('كابتن تسوباسا 1983'));
+});
+
+test('Bounded LRU cache evicts least-recently-used entries', () => {
+  const cache = new LruCache(3);
+  cache.set('a', 1).set('b', 2).set('c', 3);
+  assert.equal(cache.get('a'), 1); // a becomes most recently used
+  cache.set('d', 4);              // b is now the least-recently-used entry
+  assert.deepEqual([...cache.keys()], ['c', 'a', 'd']);
+  assert.equal(cache.has('b'), false);
+  cache.set('a', 10);             // updating a also refreshes its recency
+  cache.set('e', 5);              // c is now oldest
+  assert.deepEqual([...cache.keys()], ['d', 'a', 'e']);
+  assert.equal(cache.get('a'), 10);
+  assert.equal(cache.size, 3);
+});
+
+test('Safe fetch revalidates every redirect and applies browser-style POST downgrade', async () => {
+  const calls = [];
+  const result = await safeFetch.fetchAllowed('https://v2.hyperwatching.com/validate', {
+    method: 'POST', headers: { Authorization: 'Bearer internal', 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'token=one',
+  }, 1000, async (url, options) => {
+    calls.push({ url, options });
+    if (calls.length === 1) return new Response(null, { status: 302, headers: { location: 'https://cdn.stardima.com/continue' } });
+    return new Response('ok', { status: 200 });
+  });
+  assert.equal(result.response.status, 200);
+  assert.deepEqual(calls.map(call => call.url), [
+    'https://v2.hyperwatching.com/validate', 'https://cdn.stardima.com/continue',
+  ]);
+  assert.ok(calls.every(call => call.options.redirect === 'manual'));
+  assert.equal(calls[1].options.method, 'GET');
+  assert.equal(calls[1].options.body, undefined);
+  assert.equal(calls[1].options.headers.get('content-type'), null);
+  assert.equal(calls[1].options.headers.get('authorization'), null);
+
+  let attempted = 0;
+  const blocked = await safeFetch.fetchAllowed('https://mixdrop.co/file', {}, 1000, async () => {
+    attempted++;
+    return new Response(null, { status: 302, headers: { location: 'https://attacker.example/collect' } });
+  });
+  assert.equal(blocked.forbidden, true);
+  assert.equal(attempted, 1, 'Never fetch an off-allowlist redirect destination');
+  assert.equal(safeFetch.isAllowedProxyUrl('ftp://mixdrop.co/file'), false);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://user@mixdrop.co/file'), false);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://mixdrop.co:8443/file'), false);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://site.word.tn/video.mp4', ['site.word.tn']), true);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://not-site.word.tn/video.mp4', ['site.word.tn']), false);
+
+  const callerController = new AbortController();
+  const aborted = safeFetch.fetchAllowed('https://mixdrop.co/slow', { signal: callerController.signal }, 1000,
+    (_url, options) => new Promise((resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(new Error('request aborted')), { once: true });
+    }));
+  callerController.abort();
+  await assert.rejects(aborted, /request aborted/);
+});
+
+test('Embed-page resolution accepts allowlisted redirects and blocks redirects to arbitrary hosts', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  const initial = 'https://mixdrop.co/e/sample';
+  const final = 'https://cdn.stardima.com/player';
+  try {
+    globalThis.fetch = async (input, options) => {
+      const url = String(input);
+      calls.push({ url, redirect: options.redirect });
+      if (url === initial) return new Response(null, { status: 302, headers: { location: final } });
+      if (url === final) return new Response('<script>file="https://cdn.stardima.com/video.mp4"</script>');
+      throw new Error('Unexpected fetch ' + url);
+    };
+    const resolved = await hosts.resolveHost(initial);
+    assert.equal(resolved.url, 'https://cdn.stardima.com/video.mp4');
+    assert.deepEqual(calls.map(call => call.url), [initial, final]);
+    assert.ok(calls.every(call => call.redirect === 'manual'));
+
+    calls.length = 0;
+    globalThis.fetch = async (input, options) => {
+      calls.push({ url: String(input), redirect: options.redirect });
+      return new Response(null, { status: 302, headers: { location: 'https://attacker.example/collect' } });
+    };
+    assert.equal(await hosts.resolveHost(initial), null);
+    assert.equal(calls.length, 1, 'The disallowed destination is rejected before any fetch');
+    assert.equal(calls[0].redirect, 'manual');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Catalog snapshot scanner accepts a complete census and rejects partial or changing pagination', async () => {
+  const pages = [
+    { pagination: { last_page: 3, total: 3 }, videos: [{ url: '/tvshow/one', title: 'أبطال', poster_url: '/one.jpg' }] },
+    { pagination: { last_page: 3, total: 3 }, videos: [{ url: '/tvshow/two', title: 'Ben 10', poster_url: '/two.jpg' }] },
+    { pagination: { last_page: 3, total: 3 }, videos: [{ url: '/movie/three', title: 'توم وجيري', poster_url: '/three.jpg' }] },
+  ];
+  const jsonResponse = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+  const fetchPages = async input => {
+    const page = Number(new URL(String(input)).searchParams.get('page'));
+    return jsonResponse(pages[page - 1]);
+  };
+  const complete = await catalogBuilder.build('mosalsalat', 'series', {
+    base: 'https://catalog.example', fetchImpl: fetchPages, concurrency: 2,
+    attempts: 1, retryDelay: 0, pageDelay: 0, onProgress() {},
+  });
+  assert.equal(complete.count, 3);
+  assert.deepEqual(complete.items.map(row => row[0]).sort(), ['one', 'three', 'two']);
+
+  const missingPage = async input => {
+    const page = Number(new URL(String(input)).searchParams.get('page'));
+    if (page === 2) return new Response('unavailable', { status: 503 });
+    return jsonResponse(pages[page - 1]);
+  };
+  await assert.rejects(catalogBuilder.build('mosalsalat', 'series', {
+    base: 'https://catalog.example', fetchImpl: missingPage, concurrency: 1,
+    attempts: 2, retryDelay: 0, pageDelay: 0,
+  }), /page 2 failed after 2 attempt/);
+
+  const changingPage = async input => {
+    const page = Number(new URL(String(input)).searchParams.get('page'));
+    if (page === 1) return jsonResponse({ pagination: { last_page: 2, total: 2 }, videos: pages[0].videos });
+    return jsonResponse({ pagination: { last_page: 3, total: 3 }, videos: pages[1].videos });
+  };
+  await assert.rejects(catalogBuilder.build('mosalsalat', 'series', {
+    base: 'https://catalog.example', fetchImpl: changingPage, concurrency: 1,
+    attempts: 1, retryDelay: 0, pageDelay: 0,
+  }), /pagination changed/);
+
+  const shortPageWithoutTotals = async input => {
+    const page = Number(new URL(String(input)).searchParams.get('page'));
+    if (page === 1) return jsonResponse({ pagination: { last_page: 2 }, videos: pages[0].videos });
+    return jsonResponse({ pagination: { last_page: 2 }, videos: [] });
+  };
+  await assert.rejects(catalogBuilder.build('mosalsalat', 'series', {
+    base: 'https://catalog.example', fetchImpl: shortPageWithoutTotals, concurrency: 1,
+    attempts: 1, retryDelay: 0, pageDelay: 0,
+  }), /invalid last-page size/);
+});
+
+test('Strict paginated scans reject missing pages, changing totals, and boundary churn', async () => {
+  const fixture = {
+    1: { pagination: { last_page: 2, total: 3, current_page: 1 }, videos: [{ url: '/tvshow/one' }, { url: '/tvshow/two' }] },
+    2: { pagination: { last_page: 2, total: 3, current_page: 2 }, videos: [{ url: '/tvshow/three' }] },
+  };
+  const complete = await paginatedScan.scanListing({
+    label: 'fixture', fetchPage: async page => fixture[page], keyOf: row => row.url.split('/').pop(),
+    concurrency: 1, attempts: 1, retryDelay: 0,
+  });
+  assert.equal(complete.rowCount, 3);
+  assert.deepEqual(complete.rows.map(row => row.url), ['/tvshow/one', '/tvshow/two', '/tvshow/three']);
+
+  await assert.rejects(paginatedScan.scanListing({
+    label: 'changed-total',
+    fetchPage: async page => page === 1 ? fixture[1] : {
+      pagination: { last_page: 2, total: 4, current_page: 2 }, videos: fixture[2].videos,
+    },
+    keyOf: row => row.url.split('/').pop(), concurrency: 1, attempts: 1, retryDelay: 0,
+  }), /total changed/);
+
+  let firstCalls = 0;
+  await assert.rejects(paginatedScan.scanListing({
+    label: 'changed-boundary',
+    fetchPage: async page => {
+      if (page === 1 && ++firstCalls > 1) return {
+        pagination: fixture[1].pagination, videos: [{ url: '/tvshow/replaced' }, { url: '/tvshow/two' }],
+      };
+      return fixture[page];
+    },
+    keyOf: row => row.url.split('/').pop(), concurrency: 1, attempts: 1, retryDelay: 0,
+  }), /boundary rows changed/);
+});
+
+test('Genre refresh writes only a complete category census and preserves the old file on failure', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stardima-genres-test-'));
+  const output = path.join(dir, 'genres.json');
+  const html = '<label for="category-all"><span>كل التصنيفات</span>الكل</label>'
+    + '<label for="category-action"><span>تصنيف</span>أكشن</label>';
+  const getHtmlImpl = async () => html;
+  const getJsonImpl = async input => {
+    const url = new URL(String(input));
+    const page = Number(url.searchParams.get('page'));
+    const section = url.pathname.split('/').pop();
+    const category = url.searchParams.get('category');
+    if (category !== 'action') throw new Error('unexpected category');
+    if (section === 'mosalsalat') {
+      return page === 1
+        ? { pagination: { last_page: 2, total: 2, current_page: 1 }, videos: [{ url: '/tvshow/one' }] }
+        : { pagination: { last_page: 2, total: 2, current_page: 2 }, videos: [{ url: '/tvshow/two' }] };
+    }
+    return { pagination: { last_page: 1, total: 1, current_page: 1 }, videos: [{ url: '/movie/three' }] };
+  };
+  try {
+    const { snapshot } = await genreBuilder.refreshGenres({
+      base: 'https://catalog.example', output, getHtmlImpl, getJsonImpl,
+      groupConcurrency: 2, pageConcurrency: 1, attempts: 1, retryDelay: 0, onProgress() {},
+    });
+    assert.deepEqual(snapshot.labels, [['action', 'أكشن']]);
+    assert.equal(snapshot.counts.action, 3);
+    assert.equal(snapshot.items.one, '0');
+    assert.equal(snapshot.items.three, '0');
+    assert.equal(JSON.parse(fs.readFileSync(output, 'utf8')).counts.action, 3);
+
+    fs.writeFileSync(output, 'preserve-this-snapshot');
+    await assert.rejects(genreBuilder.refreshGenres({
+      base: 'https://catalog.example', output, getHtmlImpl,
+      getJsonImpl: async input => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/mosalsalat') && url.searchParams.get('page') === '2') throw new Error('incomplete page');
+        return getJsonImpl(input);
+      },
+      groupConcurrency: 2, pageConcurrency: 1, attempts: 1, retryDelay: 0, onProgress() {},
+    }), /failed after 1 attempt/);
+    assert.equal(fs.readFileSync(output, 'utf8'), 'preserve-this-snapshot');
+
+    let htmlCalls = 0;
+    await assert.rejects(genreBuilder.refreshGenres({
+      base: 'https://catalog.example', output,
+      getHtmlImpl: async () => (++htmlCalls === 1 ? html : html.replace('أكشن', 'أكشن محدث')),
+      getJsonImpl, htmlAttempts: 1,
+      groupConcurrency: 2, pageConcurrency: 1, attempts: 1, retryDelay: 0, onProgress() {},
+    }), /category labels changed/);
+    assert.equal(fs.readFileSync(output, 'utf8'), 'preserve-this-snapshot');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Family refresh requires complete language and episode scans before replacing the snapshot', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stardima-families-test-'));
+  const output = path.join(dir, 'families.json');
+  const langOutput = path.join(dir, 'lang-map.json');
+  const catalogData = {
+    series: { items: [
+      ['one', 'مسلسل الاختبار', '', '2000'],
+      ['two', 'مسلسل الاختبار', '', '2000'],
+      ['other', 'عمل منفرد', '', '2001'],
+    ] },
+    movies: { items: [['film', 'فيلم مستقل', '', '2000']] },
+  };
+  const titlesData = { one: { d: 'وصف المسلسل' }, two: { d: 'وصف مختلف' } };
+  const languageRows = {
+    'mosalsalat:dub': [{ url: '/tvshow/one' }],
+    'mosalsalat:sub': [{ url: '/tvshow/two' }],
+    'aflam:dub': [{ url: '/movie/film' }],
+    'aflam:sub': [],
+  };
+  const getJsonImpl = async input => {
+    const url = new URL(String(input));
+    const section = url.pathname.split('/').pop();
+    const language = url.searchParams.get('language');
+    const videos = languageRows[`${section}:${language}`];
+    if (!videos) throw new Error('unexpected filter');
+    return { pagination: { last_page: 1, total: videos.length, current_page: 1 }, videos };
+  };
+  const getSeriesMetaImpl = async slug => ({
+    type: 'series', videos: [{ season: 1, episode: 1, episodeId: slug === 'one' ? '101' : '201' }],
+  });
+  const options = {
+    output, langOutput, titlesData, catalogData, getJsonImpl, getSeriesMetaImpl,
+    filterConcurrency: 2, pageConcurrency: 1, attempts: 1, metaAttempts: 1,
+    retryDelay: 0, onProgress() {},
+  };
+  try {
+    fs.writeFileSync(output, 'old-family-snapshot');
+    const { snapshot } = await familyBuilder.refreshFamilies(options);
+    assert.equal(snapshot.families.one.members.length, 2);
+    assert.deepEqual(JSON.parse(fs.readFileSync(langOutput, 'utf8')), snapshot.lang);
+    assert.deepEqual(snapshot.epMap.one['1:1'], [['one', '101'], ['two', '201']]);
+    assert.equal(snapshot.lang.one, 'dub');
+    assert.equal(snapshot.lang.two, 'sub');
+    assert.equal(JSON.parse(fs.readFileSync(output, 'utf8')).families.one.members.length, 2);
+
+    fs.writeFileSync(output, 'preserve-this-snapshot');
+    fs.writeFileSync(langOutput, 'preserve-this-language-map');
+    await assert.rejects(familyBuilder.refreshFamilies({
+      ...options,
+      getSeriesMetaImpl: async () => { throw new Error('metadata unavailable'); },
+    }), /series metadata .* failed after 1 attempt/);
+    assert.equal(fs.readFileSync(output, 'utf8'), 'preserve-this-snapshot');
+    assert.equal(fs.readFileSync(langOutput, 'utf8'), 'preserve-this-language-map');
+
+    await assert.rejects(familyBuilder.refreshFamilies({
+      ...options,
+      getJsonImpl: async input => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/mosalsalat') && url.searchParams.get('language') === 'sub') throw new Error('incomplete filter');
+        return getJsonImpl(input);
+      },
+    }), /failed after 1 attempt/);
+    assert.equal(fs.readFileSync(output, 'utf8'), 'preserve-this-snapshot');
+
+    await assert.rejects(familyBuilder.refreshFamilies({
+      ...options,
+      getSeriesMetaImpl: async () => ({ type: 'series', videos: [
+        { season: 1, episode: 1, episodeId: '101' }, { season: 1, episode: 2, episodeId: '101' },
+      ] }),
+    }), /reuses episode ID 101/);
+    assert.equal(fs.readFileSync(output, 'utf8'), 'preserve-this-snapshot');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Strict series metadata rejects a failed season request while normal metadata remains tolerant', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async input => {
+    const url = String(input);
+    if (url.includes('/tvshow/strict-show/play/123')) {
+      return new Response('<div data-season-id="9" data-season-number="1"></div>', { headers: { 'content-type': 'text/html' } });
+    }
+    if (url.includes('/tvshow/strict-show')) {
+      return new Response('<meta property="og:title" content="Strict Show"><a href="/tvshow/strict-show/play/123">play</a>', {
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url.includes('/series/season/9')) return new Response('temporarily unavailable', { status: 503 });
+    if (url.includes('stardima-proxy')) return new Response('temporarily unavailable', { status: 503 });
+    throw new Error('Unexpected mocked URL');
+  };
+  try {
+    const tolerant = await stardima.getSeriesMeta('strict-show');
+    assert.deepEqual(tolerant.videos, []);
+    await assert.rejects(stardima.getSeriesMeta('strict-show', { strict: true }), /503/);
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test('Arabic Collation Sorting (byTitleAr - Arabic before English/Numbers)', () => {
@@ -51,6 +378,13 @@ test('Worker Bundle Integration Check', async () => {
   const mod = await import('file://' + path.join(__dirname, '../worker-addon.js'));
   const worker = mod.default || mod;
   assert.equal(typeof worker.fetch, 'function');
+
+  // The disabled JCartoon series retain only artwork hints in the deployed bundle.
+  const bundleText = fs.readFileSync(path.join(__dirname, '../worker-addon.js'), 'utf8');
+  const jcSeriesSample = require('../src/jcartoon.json').series.find(x => x.episodes && x.episodes.length);
+  assert.ok(jcSeriesSample && bundleText.includes(jcSeriesSample.title));
+  assert.ok(bundleText.includes(jcSeriesSample.poster), 'Keep the poster hints used by Dima cards');
+  assert.ok(!bundleText.includes(jcSeriesSample.episodes[0][0]), 'Do not embed inactive JCartoon episode IDs');
 
   // Test local /health endpoint
   const req = new Request('http://localhost:7000/health');
@@ -136,6 +470,138 @@ test('Worker Bundle Integration Check', async () => {
     assert.equal(imdbCount[imdb], 1, `Duplicate IMDb mapping detected for ${imdb} (slug: ${slug})`);
   }
 });
+
+test('HLS proxy preserves adaptive quality variants unless highest quality is requested', async () => {
+  const mod = await import('file://' + path.join(__dirname, '../worker-addon.js') + '?hls-adaptive-test');
+  const worker = mod.default || mod;
+  const target = 'https://stardima-s7.stardima.com.im/test/master.m3u8';
+  const playlist = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=700000,RESOLUTION=640x360', 'low/stream.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720', 'mid/stream.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080', 'high/stream.m3u8',
+  ].join('\n');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(playlist, { headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+  const get = async quality => {
+    const url = new URL('https://addon.example/proxy');
+    url.searchParams.set('u', Buffer.from(target).toString('base64url'));
+    if (quality) url.searchParams.set('q', quality);
+    return worker.fetch(new Request(url), {}, { waitUntil() {} });
+  };
+  try {
+    const adaptive = await get();
+    assert.equal(adaptive.status, 200);
+    const adaptiveText = await adaptive.text();
+    assert.equal((adaptiveText.match(/#EXT-X-STREAM-INF/g) || []).length, 3);
+    assert.match(adaptiveText, /RESOLUTION=640x360/);
+    assert.match(adaptiveText, /RESOLUTION=1280x720/);
+    assert.match(adaptiveText, /RESOLUTION=1920x1080/);
+
+    const best = await get('best');
+    const bestText = await best.text();
+    assert.equal((bestText.match(/#EXT-X-STREAM-INF/g) || []).length, 1);
+    assert.match(bestText, /RESOLUTION=1920x1080/);
+    const legacyAuto = await get('auto');
+    assert.equal((await legacyAuto.text()).match(/#EXT-X-STREAM-INF/g).length, 3);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Deep diagnostics are private and the authorised alert-test path remains usable', async () => {
+  const mod = await import('file://' + path.join(__dirname, '../worker-addon.js') + '?diagnostics-auth-test');
+  const worker = mod.default || mod;
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw new Error('unexpected unauthorised network call'); };
+  try {
+    for (const route of ['/health?deep=1', '/alert-test']) {
+      const response = await worker.fetch(new Request('https://addon.example' + route), {}, { waitUntil() {} });
+      assert.equal(response.status, 404, route);
+    }
+    assert.equal(calls, 0, 'Unauthorised diagnostic requests must not trigger network work');
+
+    globalThis.fetch = async input => {
+      calls++;
+      const url = String(input);
+      if (url.includes('/issues?state=open&labels=alert')) return new Response('[]', { status: 200 });
+      if (url === 'https://api.github.com/repos/Albrall/stardima-addon/issues') {
+        return new Response(JSON.stringify({ number: 17, html_url: 'https://github.com/Albrall/stardima-addon/issues/17' }), { status: 201 });
+      }
+      throw new Error('Unexpected mocked URL ' + url);
+    };
+    const response = await worker.fetch(new Request('https://addon.example/alert-test', {
+      headers: { authorization: 'Bearer local-test-token' },
+    }), { DIAGNOSTICS_TOKEN: 'local-test-token', ALERT_GH_TOKEN: 'local-gh-token' }, { waitUntil() {} });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).sent, true);
+    assert.equal(calls, 2);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Manifest responds from its saved index while upstream requests are stalled', async () => {
+  const mod = await import('file://' + path.join(__dirname, '../worker-addon.js') + '?manifest-fast-test');
+  const worker = mod.default || mod;
+  const originalFetch = globalThis.fetch;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const background = [];
+  let upstreamCalls = 0;
+  globalThis.fetch = () => { upstreamCalls++; return gate.then(() => new Response('unavailable', { status: 503 })); };
+  const route = worker.fetch(new Request('https://addon.example/manifest.json'), {}, { waitUntil: p => background.push(p) });
+  let timer;
+  try {
+    const response = await Promise.race([
+      route,
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 250); }),
+    ]);
+    assert.ok(response, 'Manifest must not wait for the stalled upstream');
+    assert.equal(response.status, 200);
+    assert.ok(upstreamCalls > 0, 'The self-check may run in the background');
+    const manifest = await response.json();
+    assert.ok(Array.isArray(manifest.catalogs) && manifest.catalogs.length > 0);
+  } finally {
+    clearTimeout(timer);
+    release();
+    await route.catch(() => {});
+    await Promise.allSettled(background);
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Nuvio chunked catalog mode covers the same works in smaller pages', async () => {
+  const mod = await import('file://' + path.join(__dirname, '../worker-addon.js') + '?nuvio-chunk-test');
+  const worker = mod.default || mod;
+  const originalFetch = globalThis.fetch;
+  const background = [];
+  globalThis.fetch = async () => new Response('unavailable', { status: 503 });
+  const ctx = { waitUntil: p => background.push(p) };
+  const headers = { 'user-agent': 'Nuvio/1.0' };
+  try {
+    const fullResponse = await worker.fetch(new Request('https://addon.example/catalog/series/stardima.json', { headers }), {}, ctx);
+    const full = (await fullResponse.json()).metas;
+    const manifestResponse = await worker.fetch(new Request('https://addon.example/manifest.json?mode=chunked', { headers }), {}, ctx);
+    const manifest = await manifestResponse.json();
+    const chunkIds = manifest.catalogs.map(c => c.id).filter(id => /^stardima-s\d+$/.test(id));
+    assert.ok(chunkIds.length > 1);
+
+    const chunked = [];
+    for (const id of chunkIds) {
+      const response = await worker.fetch(new Request(`https://addon.example/catalog/series/${id}.json?mode=chunked`, { headers }), {}, ctx);
+      assert.equal(response.status, 200);
+      const rows = (await response.json()).metas;
+      assert.ok(rows.length <= 450, `${id} must stay within the chunk limit`);
+      chunked.push(...rows);
+    }
+    const fullIds = full.map(x => x.id).sort();
+    const chunkedIds = chunked.map(x => x.id).sort();
+    assert.equal(new Set(chunkedIds).size, chunkedIds.length, 'Chunked pages must not overlap');
+    assert.deepEqual(chunkedIds, fullIds, 'Chunked mode must preserve full catalog coverage');
+  } finally {
+    await Promise.allSettled(background);
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('Catalog Pagination, Skip Support, and Cartoon Network Shelf', async () => {
   const mod = await import('file://' + path.join(__dirname, '../worker-addon.js'));
   const worker = mod.default || mod;
@@ -250,13 +716,13 @@ test('Media probe rejects error pages and verifies HLS media bytes', async () =>
   const run = async (responses) => {
     let calls = 0;
     globalThis.fetch = async (url, opts) => {
-      assert.equal(opts.headers.Range, 'bytes=0-65535');
+      assert.equal(opts.headers.get('range'), 'bytes=0-65535');
       const entry = responses[calls++];
       assert.ok(entry, 'Probe must have a bounded request count');
       if (entry.url) assert.equal(url, entry.url);
       return new Response(entry.body, { status: entry.status || 200 });
     };
-    return probeMedia('https://video.example/start', { timeout: 100 });
+    return probeMedia('https://cdn.stardima.com/start', { timeout: 100 });
   };
   try {
     assert.equal(await run([{ body: '<html>Access denied</html>' }]), false);
@@ -265,8 +731,8 @@ test('Media probe rejects error pages and verifies HLS media bytes', async () =>
     assert.equal(await run([{ body: mp4, status: 206 }]), true);
     assert.equal(await run([
       { body: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nchild.m3u8' },
-      { url: 'https://video.example/child.m3u8', body: '#EXTM3U\n#EXTINF:10,\nchunk.mp4' },
-      { url: 'https://video.example/chunk.mp4', body: mp4 },
+      { url: 'https://cdn.stardima.com/child.m3u8', body: '#EXTM3U\n#EXTINF:10,\nchunk.mp4' },
+      { url: 'https://cdn.stardima.com/chunk.mp4', body: mp4 },
     ]), true);
     assert.equal(await run([
       { body: '#EXTM3U\n#EXTINF:10,\nchunk.ts' },
@@ -274,7 +740,7 @@ test('Media probe rejects error pages and verifies HLS media bytes', async () =>
     ]), false);
     assert.equal(await run([{ body: '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\nchunk.ts' }]), false);
     globalThis.fetch = async () => { throw new Error('network failure'); };
-    assert.equal(await probeMedia('https://video.example/start'), false);
+    assert.equal(await probeMedia('https://cdn.stardima.com/start'), false);
   } finally { globalThis.fetch = original; }
 });
 
@@ -291,6 +757,7 @@ test('Server verification cache is episode-specific and expires', async () => {
         UA: 'test', unwrapEmbed: u => u, resolveHost: async url => ({ url: url + '/media', type: 'mp4' }),
       };
       if (name === './media-probe') return { probeMedia: async () => true };
+      if (name === './safe-fetch') return safeFetch;
       if (name === './async-tools') return require('../src/lib/async-tools.js');
       throw new Error(name);
     },

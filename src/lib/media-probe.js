@@ -1,11 +1,16 @@
 // Bounded playback probe: read media bytes, not merely HTTP success headers.
 // HLS requires a real segment (and, for a master, a child playlist).
+const { fetchAllowed } = require('./safe-fetch');
 const MAX_BYTES = 65536;
-async function probeMedia(url, { headers = {}, timeout = 6000 } = {}) {
+async function probeMedia(url, { headers = {}, timeout = 6000, allowedHosts = [] } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   async function read(target) {
-    const response = await fetch(target, { headers: { ...headers, Range: 'bytes=0-65535' }, signal: controller.signal });
+    const fetched = await fetchAllowed(target, {
+      headers: { ...headers, Range: 'bytes=0-65535' }, signal: controller.signal,
+    }, timeout, fetch, allowedHosts);
+    if (fetched.forbidden || fetched.tooManyRedirects) return null;
+    const response = fetched.response;
     if (!response.ok || !response.body) { await response.body?.cancel(); return null; }
     const reader = response.body.getReader();
     const chunks = []; let length = 0;
@@ -19,7 +24,7 @@ async function probeMedia(url, { headers = {}, timeout = 6000 } = {}) {
     } finally { await reader.cancel().catch(() => {}); }
     const data = new Uint8Array(length); let offset = 0;
     for (const chunk of chunks) { data.set(chunk, offset); offset += chunk.length; }
-    return { data, url: response.url || target, type: response.headers.get('content-type') || '' };
+    return { data, url: fetched.url, type: response.headers.get('content-type') || '' };
   }
   function isMedia(data) {
     // ISO BMFF (MP4/fMP4), MPEG-TS, WebM/Matroska, and raw AAC/MP3.

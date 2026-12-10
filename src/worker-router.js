@@ -8,7 +8,8 @@ const {
 } = require('./lib/stardima');
 const { getServers, getMovieServers, orderServers, serverHealth, serverResolved } = require('./lib/resolver');
 const { resolveHost, unwrapEmbed, UA } = require('./lib/hosts');
-const { withTimeout, mapLimit } = require('./lib/async-tools');
+const { isPermittedHost, isAllowedProxyUrl, fetchAllowed } = require('./lib/safe-fetch');
+const { withTimeout, mapLimit, LruCache } = require('./lib/async-tools');
 
 const NAME = 'كرتون زمان';
 // Measured again after the move off Cloudflare (2026-10-12), on Deno Deploy:
@@ -107,7 +108,7 @@ async function firstEpisodeId(slug) {
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
 
 // ---- helpers --------------------------------------------------------------
@@ -149,10 +150,8 @@ function proxiedRaw(origin, targetUrl, referer) {
   return `${origin}/proxy?u=${b64url(targetUrl)}&r=${b64url(referer || '')}`;
 }
 // Rewrite an m3u8 playlist so every URI routes back through this Worker.
-// Many hosts hand out a master playlist whose lowest rendition (360p) is what the
-// player picks first — on a tablet that looks like a blurry stream until it slowly
-// ramps up. We keep only the best rendition, so playback starts (and stays) at the
-// top quality the file actually has. `?q=auto` restores the untouched master.
+// Keep all renditions by default so the player can adapt to the user's network;
+// clients that explicitly want the highest rendition can request `?q=best`.
 function forceBestVariant(playlistText) {
   const lines = String(playlistText).split(/\r?\n/);
   const blocks = [];
@@ -420,16 +419,8 @@ async function streamSeriesMeta(slug) {
 }
 
 // ---- alphabetical catalog (embedded index + live newest pages) ------------
-const _cache = new Map();
 const MAX_CACHE_ENTRIES = 500;
-const _rawCacheSet = _cache.set.bind(_cache);
-_cache.set = function (k, v) {
-  if (_cache.size >= MAX_CACHE_ENTRIES && !_cache.has(k)) {
-    const oldestKey = _cache.keys().next().value;
-    if (oldestKey !== undefined) _cache.delete(oldestKey);
-  }
-  return _rawCacheSet(k, v);
-};
+const _cache = new LruCache(MAX_CACHE_ENTRIES);
 const FRESH_TTL = 15 * 60 * 1000; // 15 min
 
 async function fetchNewest(ep) {
@@ -1009,15 +1000,17 @@ async function buildManifest(url) {
       extra: searchExtra,
     });
   }
-  // counts come from the same lists the catalogues serve, so the description can never
-  // drift from what you actually see in the app
-  const sList = (await sortedItems('series')).filter((it) => !isAlias(it[0]));
-  const mList = (await sortedItems('movies')).filter((it) => !isAlias(it[0]));
-  const sN = sList.length + jcStandalone('series').length;
+  // Manifest metadata must be served from embedded snapshots: waiting for three
+  // upstream listing pages here can make addon installation hang for tens of seconds.
+  // Live releases are merged into catalog requests, while these counts describe the
+  // saved snapshot and independently published Dima shelves.
+  const sList = (((INDEX.series || {}).items) || []).filter(it => !isAlias(it[0]));
+  const mList = (((INDEX.movies || {}).items) || []).filter(it => !isAlias(it[0]));
+  const sN = sList.length + jcStandalone('series').length + dimaUnifiedCards(url.origin).length;
   const mN = mList.length + jcStandalone('movies').length;
   return {
     id: ID, version: VERSION, name: NAME,
-    description: 'مكتبة كرتون كاملة مرتبة أبجديًا — ' + sN + ' مسلسل و' + mN + ' فيلم، مع الحلقات وبث مباشر',
+    description: 'فهرس محفوظ (الأعداد من آخر تحديث) — ' + sN + ' مسلسل و' + mN + ' فيلم، مرتبة أبجديًا مع الحلقات وبث مباشر',
     logo: `${url.origin}/logo.svg`,
     background: `${url.origin}/background.svg`,
     resources: ['catalog', 'meta', 'stream'], types: ['series', 'movie'],
@@ -1116,16 +1109,17 @@ async function selfCheck() {
       if (!r || !r.url) continue;
       const hdr = { 'User-Agent': UA, Referer: r.referer, Accept: '*/*' };
       const nonTag = (t) => String(t).split(/\r?\n/).find((l) => l && !l.startsWith('#'));
-      const up = await fetchT(r.url, { headers: hdr }, 15000);
-      if (!up.ok) continue;
+      const first = await fetchAllowed(r.url, { headers: hdr }, 15000);
+      if (first.forbidden || first.tooManyRedirects || !first.response.ok) continue;
       if (r.type !== 'hls') { play = { ok: true, host: srv.name, type: r.type }; break; }
-      const vurl = new URL(nonTag(await up.text()), r.url).href;
-      const vu = await fetchT(vurl, { headers: hdr }, 15000);
-      if (!vu.ok) continue;
-      const surl = new URL(nonTag(await vu.text()), vurl).href;
-      const su = await fetchT(surl, { headers: { ...hdr, Range: 'bytes=0-1000' } }, 20000);
-      play = { ok: !!su.ok, host: srv.name, type: r.type, segment: su.status };
-      if (su.ok) break;
+      const vurl = new URL(nonTag(await first.response.text()), first.url).href;
+      const variant = await fetchAllowed(vurl, { headers: hdr }, 15000);
+      if (variant.forbidden || variant.tooManyRedirects || !variant.response.ok) continue;
+      const surl = new URL(nonTag(await variant.response.text()), variant.url).href;
+      const segment = await fetchAllowed(surl, { headers: { ...hdr, Range: 'bytes=0-1000' } }, 20000);
+      const segmentStatus = segment.response ? segment.response.status : segment.forbidden ? 403 : 508;
+      play = { ok: !!(segment.response && segment.response.ok), host: srv.name, type: r.type, segment: segmentStatus };
+      if (play.ok) break;
     }
     out.checks.playback = play;
   } catch (e) { out.checks.playback = { ok: false, error: String(e.message).slice(0, 100) }; }
@@ -1136,7 +1130,13 @@ async function selfCheck() {
 
 // ---- routes ---------------------------------------------------------------
 let _ctx = null; // execution context, so probes can outlive the response
-let _env = null; // worker env (holds ALERT_GH_TOKEN when configured)
+let _env = null; // worker env (holds alert/diagnostic secrets when configured)
+function diagnosticsAuthorized(req) {
+  const expected = _env && _env.DIAGNOSTICS_TOKEN;
+  if (typeof expected !== 'string' || !expected) return false;
+  const match = /^Bearer\s+([^\s]+)\s*$/i.exec(req.headers.get('authorization') || '');
+  return !!match && match[1] === expected;
+}
 let _lastCheck = 0;
 const CHECK_EVERY = 6 * 60 * 60 * 1000;
 function maybeSelfCheck(ctx) {
@@ -1286,10 +1286,12 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
   }
 
   if (path === '/alert-test') {
+    if (!diagnosticsAuthorized(req)) return textResponse('not found', 404);
     const res = await alertIssue('اختبار: تنبيه أدئون ' + NAME, 'هذه رسالة اختبار — وصلتك لأن التنبيهات تعمل. ستصلك رسالة مشابهة تلقائيًا إذا وقع عطل في الأدئون.', _env);
     return json({ sent: !!res.ok, via: 'github-issue', result: res });
   }
   if (path === '/health' && url.searchParams.get('deep')) {
+    if (!diagnosticsAuthorized(req)) return textResponse('not found', 404);
     return json(await selfCheck());
   }
   if (path === '/health') {
@@ -2066,48 +2068,6 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
   }
 
 
-const ALLOWED_TARGET_DOMAINS = [
-  'stardima.com',
-  'stardima.net',
-  'cartoon.com.im',
-  'stardima.com.im',
-  'hyperwatching.com',
-  'strema.top',
-  'iimag.top', // current source wrapper (inner target is validated separately)
-  'savefiles.org',
-  'jcartoon.top',
-  'themoviedb.org',
-  'tmdb.org',
-  'tnmr.org',
-  'voe.sx',
-  'mp4upload.com',
-  // uqload
-  'uqload.to', 'uqload.co', 'uqload.io', 'uqload.ws', 'uqload.vc', 'uqload.is', 'uqload.com',
-  // mixdrop
-  'mixdrop.top', 'mxdrop.click', 'mxcontent.net', 'mixdrop.co', 'mixdrop.to', 'mixdrop.sx', 'mixdrop.is', 'mixdrop.bz', 'mixdrop.ch', 'mixdrop.ms', 'mixdrop.gl',
-  // goodstream
-  'goodstream.one', 'goodstream.co',
-  // streamwish / streamhg / hgcloud
-  'streamhg.com', 'hgcloud.to', 'streamwish.to', 'streamwish.com',
-  // dood
-  'dood.to', 'dood.so', 'dood.ws', 'dood.re', 'dood.pm', 'doodstream.com',
-  // vidmoly
-  'vidmoly.to', 'vidmoly.me',
-];
-
-function isPermittedHost(targetUrlOrHostname) {
-  if (!targetUrlOrHostname || typeof targetUrlOrHostname !== 'string') return false;
-  let hostname = targetUrlOrHostname.toLowerCase().trim();
-  try {
-    if (hostname.includes('://')) {
-      hostname = new URL(hostname).hostname.toLowerCase();
-    }
-  } catch (e) {
-    return false;
-  }
-  return ALLOWED_TARGET_DOMAINS.some(apex => hostname === apex || hostname.endsWith('.' + apex));
-}
-
   // /proxy/embed?u=<b64url embed> — resolve the host embed FRESH at playback time
   if (path === '/proxy/embed') {
     const embedUrl = unb64url(url.searchParams.get('u') || '');
@@ -2123,13 +2083,17 @@ function isPermittedHost(targetUrlOrHostname) {
       try {
         const r = await resolveHost(embedUrl);
         if (!r || !r.url) { lastStatus = 404; continue; }
+        if (!isAllowedProxyUrl(r.url)) return textResponse('forbidden resolved target', 403);
         if (r.type === 'hls') {
-          const up = await fetchT(r.url, { headers: { 'User-Agent': UA, Referer: r.referer, Accept: '*/*' } }, 12000);
+          const fetched = await fetchAllowed(r.url, { headers: { 'User-Agent': UA, Referer: r.referer, Accept: '*/*' } }, 12000);
+          if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
+          if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
+          const up = fetched.response;
           lastStatus = up.status;
           if (!up.ok) continue; // try a fresh CDN edge
           const txt = await up.text();
-          const rw = rewriteM3u8(txt, r.url, r.referer, origin);
-          return playlistResponse(url.searchParams.get('q') === 'auto' ? rw : (forceBestVariant(rw) || rw));
+          const rw = rewriteM3u8(txt, fetched.url, r.referer, origin);
+          return playlistResponse(url.searchParams.get('q') === 'best' ? (forceBestVariant(rw) || rw) : rw);
         }
         if (r.type === 'mp4') {
           // Redirect the player directly to /proxy so all subsequent seek and Range requests
@@ -2146,7 +2110,10 @@ function isPermittedHost(targetUrlOrHostname) {
         }
         const hdrs = { 'User-Agent': UA, Referer: r.referer, Accept: '*/*' };
         const range = req.headers.get('range'); if (range) hdrs.Range = range;
-        const up = await fetchT(r.url, { headers: hdrs }, 20000);
+        const fetched = await fetchAllowed(r.url, { headers: hdrs }, 20000);
+        if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
+        if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
+        const up = fetched.response;
         lastStatus = up.status;
         if (!up.ok) continue;
         return passthrough(up, req);
@@ -2166,23 +2133,24 @@ function isPermittedHost(targetUrlOrHostname) {
     const referer = refParam ? unb64url(refParam) : undefined;
     if (!/^https?:\/\//i.test(target || '')) return textResponse('bad target', 400);
 
-    // Validate that the target host belongs to permitted video / CDN / source domains
-    try {
-      if (!isPermittedHost(target)) return textResponse('forbidden target domain', 403);
-    } catch (e) {
-      return textResponse('invalid target url', 400);
-    }
+    // Validate protocol, credentials, port, and host before contacting the upstream.
+    if (!isAllowedProxyUrl(target)) return textResponse('forbidden target domain', 403);
     try {
       const hdrs = { 'User-Agent': UA, Accept: '*/*' };
       if (referer) hdrs.Referer = referer;
       const range = req.headers.get('range'); if (range) hdrs.Range = range;
       // Segments are fetched hundreds of times per episode and the video CDNs drop the
       // odd request, which the player shows as a stall. Retry those, never a real 404.
-      let up = null, lastErr = null;
+      let up = null, finalTarget = target, lastErr = null;
       for (let i = 0; i < 3; i++) {
         if (i) await sleep(250 * i);
-        try { up = await fetchT(target, { headers: hdrs, redirect: 'follow' }, 15000); }
-        catch (e) {
+        try {
+          const fetched = await fetchAllowed(target, { headers: hdrs }, 15000);
+          if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
+          if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
+          up = fetched.response;
+          finalTarget = fetched.url;
+        } catch (e) {
           lastErr = e;
           console.error('[proxy] upstream attempt failed:', target, (e && e.message) || e);
           up = null;
@@ -2197,10 +2165,10 @@ function isPermittedHost(targetUrlOrHostname) {
       }
       if (!up.ok) return textResponse('upstream ' + up.status, up.status);
       const ctype = up.headers.get('content-type') || '';
-      if (/\.m3u8(\?|$)/i.test(target) || /mpegurl/i.test(ctype)) {
+      if (/\.m3u8(\?|$)/i.test(finalTarget) || /mpegurl/i.test(ctype)) {
         const txt2 = await up.text();
-        const rw2 = rewriteM3u8(txt2, target, referer, url.origin);
-        return playlistResponse(url.searchParams.get('q') === 'auto' ? rw2 : (forceBestVariant(rw2) || rw2));
+        const rw2 = rewriteM3u8(txt2, finalTarget, referer, url.origin);
+        return playlistResponse(url.searchParams.get('q') === 'best' ? (forceBestVariant(rw2) || rw2) : rw2);
       }
       return passthrough(up, req);
     } catch (e) {

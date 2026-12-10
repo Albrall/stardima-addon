@@ -8,6 +8,7 @@
 const stardima = require('./stardima');
 const { probeMedia } = require('./media-probe');
 const { withTimeout, mapLimit } = require('./async-tools');
+const { fetchAllowed, isAllowedProxyUrl } = require('./safe-fetch');
 const { resolveHost, unwrapEmbed, UA } = require('./hosts');
 
 function decodeEntities(s) {
@@ -32,16 +33,21 @@ function extractInertiaProps(html) {
 // A server the source is still "processing" has no link at all — every id 404s — so it
 // is reported as pending instead of costing a request that can only fail.
 async function getHyperwatchingServers(watchUrl) {
-  let html;
+  if (!isAllowedProxyUrl(watchUrl)) return { servers: [], pending: 0 };
+  let html, baseUrl;
   try {
-    const res = await fetch(watchUrl, { signal: AbortSignal.timeout(6000), headers: { 'User-Agent': UA, 'Referer': stardima.BASE + '/', 'Accept-Language': 'en-US,en;q=0.9' } });
-    html = await res.text();
+    const fetched = await fetchAllowed(watchUrl, {
+      headers: { 'User-Agent': UA, 'Referer': stardima.BASE + '/', 'Accept-Language': 'en-US,en;q=0.9' },
+    }, 6000);
+    if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return { servers: [], pending: 0 };
+    html = await fetched.response.text();
+    baseUrl = fetched.url;
   } catch (e) { return { servers: [], pending: 0 }; }
   const props = extractInertiaProps(html);
   const video = props && props.props && props.props.video;
   if (!video || !video.hashid || !Array.isArray(video.servers)) return { servers: [], pending: 0 };
-  const hashid = video.hashid;
-  const base = new URL(watchUrl).origin; // https://v2.hyperwatching.com
+  const hashid = String(video.hashid);
+  const base = new URL(baseUrl).origin; // https://v2.hyperwatching.com
   let pending = 0;
   const completed = video.servers.filter((s) => {
     if (s.status && s.status !== 'completed') { pending++; return false; }
@@ -50,13 +56,16 @@ async function getHyperwatchingServers(watchUrl) {
   // Bounded concurrency, stable order: one slow host no longer blocks each next host.
   const results = await mapLimit(completed.slice(0, 12), 4, async (s) => {
     try {
-      const res = await fetch(`${base}/embed/${hashid}/server/${s.id}/url`, {
-        signal: AbortSignal.timeout(4000),
-        headers: { 'User-Agent': UA, 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'Referer': watchUrl },
-      });
-      if (!res.ok) { await res.body?.cancel(); return null; }
-      const data = await res.json();
-      return data && data.watch_url ? { name: s.name || ('server ' + s.server_id), embedUrl: decodeEntities(data.watch_url), is_vip: !!s.is_vip } : null;
+      const apiUrl = `${base}/embed/${encodeURIComponent(hashid)}/server/${encodeURIComponent(String(s.id))}/url`;
+      const fetched = await fetchAllowed(apiUrl, {
+        headers: { 'User-Agent': UA, 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'Referer': baseUrl },
+      }, 4000);
+      if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
+      const data = await fetched.response.json();
+      const embedUrl = data && data.watch_url ? decodeEntities(data.watch_url) : '';
+      return isAllowedProxyUrl(embedUrl)
+        ? { name: s.name || ('server ' + s.server_id), embedUrl, is_vip: !!s.is_vip }
+        : null;
     } catch (e) { return null; }
   });
   const servers = results.filter(Boolean);

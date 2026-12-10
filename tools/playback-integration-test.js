@@ -5,9 +5,11 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const asyncTools = require('../src/lib/async-tools.js');
+const safeFetch = require('../src/lib/safe-fetch.js');
 const stardima = require('../src/lib/stardima.js');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+const headerValue = (headers, name) => headers?.get?.(name) ?? headers?.[name] ?? headers?.[name.toLowerCase()];
 
 function resolverFixture({ probe = async () => true, resolve = async url => ({ url: url + '/video.mp4' }), fetch } = {}) {
   const context = vm.createContext({
@@ -16,6 +18,10 @@ function resolverFixture({ probe = async () => true, resolve = async url => ({ u
       if (name === './stardima') return { BASE: 'https://source.example' };
       if (name === './hosts') return { UA: 'test', unwrapEmbed: u => u, resolveHost: resolve };
       if (name === './media-probe') return { probeMedia: probe };
+      if (name === './safe-fetch') return {
+        ...safeFetch,
+        fetchAllowed: (target, opts, ms) => safeFetch.fetchAllowed(target, opts, ms, fetch || globalThis.fetch),
+      };
       if (name === './async-tools') return asyncTools;
       throw new Error(name);
     },
@@ -66,9 +72,9 @@ test('Hyperwatching discovery is concurrent, stable and skips pending uploads', 
     if (url.endsWith('/watch/test')) return new Response(`<div data-page="${props}"></div>`);
     started++;
     await gate.promise;
-    return new Response(JSON.stringify({ watch_url: 'https://host.example/' + /server\/(\d+)/.exec(url)[1] }));
+    return new Response(JSON.stringify({ watch_url: 'https://mixdrop.co/e/' + /server\/(\d+)/.exec(url)[1] }));
   } });
-  const request = resolver.getHyperwatchingServers('https://embed.example/watch/test');
+  const request = resolver.getHyperwatchingServers('https://v2.hyperwatching.com/watch/test');
   await delay(10);
   assert.equal(started, 4, 'Four ready servers should start before any completes');
   gate.resolve();
@@ -94,6 +100,10 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false } =
     structuredClone, setTimeout, clearTimeout, TextEncoder, TextDecoder, btoa, atob, console,
     require(name) {
       if (name === './lib/async-tools') return asyncTools;
+      if (name === './lib/safe-fetch') return {
+        ...safeFetch,
+        fetchAllowed: (target, opts, ms) => safeFetch.fetchAllowed(target, opts, ms, context.fetch || globalThis.fetch),
+      };
       if (name === './lib/stardima') return { ...stardima, BASE: 'https://source.example', getSeriesMeta: async slug => {
         metaCalls++; await delay(5);
         if (emptyFirst && metaCalls === 1) return { name: 'مسلسل الاختبار', videos: [] };
@@ -164,7 +174,7 @@ test('Range proxy forwards seeking headers and preserves partial-content respons
   const original = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     assert.equal(url, 'https://video.tmdb.org/test.mp4');
-    assert.equal(options.headers.Range, 'bytes=1024-2047');
+    assert.equal(headerValue(options.headers, 'range'), 'bytes=1024-2047');
     return new Response(new Uint8Array(1024), { status: 206, headers: {
       'content-type': 'video/mp4', 'content-range': 'bytes 1024-2047/10000',
       'content-length': '1024', 'accept-ranges': 'bytes',
@@ -181,6 +191,115 @@ test('Range proxy forwards seeking headers and preserves partial-content respons
   } finally { globalThis.fetch = original; }
 });
 
+
+test('Proxy manually follows allowed redirects and blocks off-allowlist redirect destinations', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const originalFetch = globalThis.fetch;
+  const target = 'https://video.tmdb.org/test.mp4';
+  const middle = 'https://cdn.stardima.com/edge.mp4';
+  const final = 'https://stardima-s7.stardima.com.im/final.mp4';
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = String(input);
+    calls.push({ url, redirect: options.redirect, range: headerValue(options.headers, 'range') });
+    if (url === target) return new Response(null, { status: 302, headers: { location: middle } });
+    if (url === middle) return new Response(null, { status: 307, headers: { location: final } });
+    if (url === final) return new Response(new Uint8Array([0, 1, 2, 3]), { status: 206, headers: {
+      'content-type': 'video/mp4', 'content-range': 'bytes 0-3/100', 'accept-ranges': 'bytes',
+    } });
+    throw new Error('unexpected fetch ' + url);
+  };
+  try {
+    const token = Buffer.from(target).toString('base64url');
+    const response = await worker.fetch(new Request('https://addon.example/proxy?u=' + token, {
+      headers: { Range: 'bytes=0-3' },
+    }), {}, {});
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get('content-range'), 'bytes 0-3/100');
+    assert.deepEqual(calls.map(call => call.url), [target, middle, final]);
+    assert.ok(calls.every(call => call.redirect === 'manual'));
+    assert.ok(calls.every(call => call.range === 'bytes=0-3'));
+
+    calls.length = 0;
+    globalThis.fetch = async (input, options = {}) => {
+      calls.push({ url: String(input), redirect: options.redirect });
+      return new Response(null, { status: 302, headers: { location: 'https://attacker.example/collect.mp4' } });
+    };
+    const blocked = await worker.fetch(new Request('https://addon.example/proxy?u=' + token), {}, {});
+    assert.equal(blocked.status, 403);
+    assert.equal(calls.length, 1, 'An off-allowlist redirect destination must never be fetched');
+    assert.equal(calls[0].redirect, 'manual');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Embed proxy validates HLS redirects and rewrites URIs from the final allowed URL', async () => {
+  const source = fs.readFileSync(new URL('../src/worker-router.js', import.meta.url), 'utf8')
+    .replace('/*__INDEX__*/{}', '{}');
+  const initial = 'https://cdn.stardima.com/master.m3u8';
+  const final = 'https://stardima-s7.stardima.com.im/redirected/master.m3u8';
+  const mediaInitial = 'https://cdn.stardima.com/file.mp4';
+  const mediaFinal = 'https://stardima-s7.stardima.com.im/redirected/file.mp4';
+  const calls = [];
+  let mode = 'hls';
+  const context = vm.createContext({
+    module: { exports: {} }, Date, URL, Request, Response, Headers, AbortSignal, AbortController,
+    structuredClone, setTimeout, clearTimeout, TextEncoder, TextDecoder, btoa, atob, console,
+    fetch: async (input, options = {}) => {
+      const url = String(input);
+      calls.push({ url, redirect: options.redirect, range: headerValue(options.headers, 'range') });
+      if (mode === 'hls' && url === initial) return new Response(null, { status: 302, headers: { location: final } });
+      if (mode === 'hls' && url === final) return new Response(`#EXTM3U
+#EXTINF:10,
+segment.ts`, {
+        headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+      });
+      if (mode === 'file' && url === mediaInitial) return new Response(null, { status: 302, headers: { location: mediaFinal } });
+      if (mode === 'file' && url === mediaFinal) return new Response(new Uint8Array([0, 1, 2, 3]), { status: 206, headers: {
+        'content-type': 'video/mp4', 'content-range': 'bytes 0-3/50', 'accept-ranges': 'bytes',
+      } });
+      throw new Error('unexpected fetch ' + url);
+    },
+    require(name) {
+      if (name === './lib/stardima') return stardima;
+      if (name === './lib/resolver') return {
+        getServers: async () => ({ servers: [] }), getMovieServers: async () => ({ servers: [] }),
+        orderServers: async values => values, serverHealth: () => 'unknown', serverResolved: () => null,
+      };
+      if (name === './lib/hosts') return {
+        UA: 'test-agent', unwrapEmbed: value => value,
+        resolveHost: async embedUrl => ({ url: mode === 'hls' ? initial : mediaInitial, type: mode === 'hls' ? 'hls' : 'file', referer: embedUrl }),
+      };
+      if (name === './lib/async-tools') return asyncTools;
+      if (name === './lib/safe-fetch') return {
+        ...safeFetch,
+        fetchAllowed: (target, opts, ms) => safeFetch.fetchAllowed(target, opts, ms, context.fetch),
+      };
+      throw new Error('unexpected module ' + name);
+    },
+  });
+  vm.runInContext(source, context);
+  const embed = Buffer.from('https://mixdrop.co/e/sample').toString('base64url');
+  const response = await context.module.exports.fetch(new Request('https://addon.example/proxy/embed?u=' + embed), {}, {});
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls.map(call => call.url), [initial, final]);
+  assert.ok(calls.every(call => call.redirect === 'manual'));
+  const lines = (await response.text()).split('\n').filter(line => line && !line.startsWith('#'));
+  assert.equal(lines.length, 1);
+  const proxied = new URL(lines[0]);
+  assert.equal(Buffer.from(proxied.searchParams.get('u'), 'base64url').toString(),
+    'https://stardima-s7.stardima.com.im/redirected/segment.ts');
+
+  calls.length = 0;
+  mode = 'file';
+  const ranged = await context.module.exports.fetch(new Request('https://addon.example/proxy/embed?u=' + embed, {
+    headers: { Range: 'bytes=0-3' },
+  }), {}, {});
+  assert.equal(ranged.status, 206);
+  assert.equal(ranged.headers.get('content-range'), 'bytes 0-3/50');
+  assert.deepEqual(calls.map(call => call.url), [mediaInitial, mediaFinal]);
+  assert.ok(calls.every(call => call.redirect === 'manual'));
+  assert.ok(calls.every(call => call.range === 'bytes=0-3'));
+});
 
 test('Empty transient metadata is retried instead of being cached on the detail route', async () => {
   const { request, stats } = routerFixture({ emptyFirst: true, noFamily: true });

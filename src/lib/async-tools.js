@@ -19,4 +19,29 @@ async function mapLimit(items, limit, task) {
   }));
   return results;
 }
-module.exports = { withTimeout, mapLimit };
+class LruCache extends Map {
+  constructor(limit = 500) {
+    super();
+    this.limit = Math.max(1, Math.floor(Number(limit) || 1));
+  }
+  get(key) {
+    if (!super.has(key)) return undefined;
+    const value = super.get(key);
+    // Map iteration order is oldest -> newest. A read makes this the newest entry.
+    super.delete(key);
+    super.set(key, value);
+    return value;
+  }
+  set(key, value) {
+    if (super.has(key)) {
+      // Updating an existing key is also recent use.
+      super.delete(key);
+    } else if (super.size >= this.limit) {
+      const oldest = super.keys().next().value;
+      if (oldest !== undefined) super.delete(oldest);
+    }
+    super.set(key, value);
+    return this;
+  }
+}
+module.exports = { withTimeout, mapLimit, LruCache };

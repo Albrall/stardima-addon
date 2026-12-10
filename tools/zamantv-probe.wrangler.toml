@@ -1,0 +1,4 @@
+name = "krtoonzaman-source-probe"
+main = "zamantv-probe-worker.mjs"
+compatibility_date = "2025-01-01"
+workers_dev = true
