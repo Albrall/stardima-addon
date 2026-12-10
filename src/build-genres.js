@@ -1,82 +1,142 @@
-// Builds the category (genre) map for the embedded index: one pass over every
-// site category for both sections, producing slug -> label + slug -> items.
-const { getJson, getHtml, BASE } = require('./lib/stardima');
+// Builds the genre map only from complete, internally consistent upstream scans.
+// No existing snapshot is touched until every category/section census succeeds.
 const fs = require('fs');
 const path = require('path');
+const { getJson, getHtml, BASE } = require('./lib/stardima');
+const { scanListing, mapLimitFailFast } = require('./lib/paginated-scan');
 
 const CONC = 4;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function slugFromUrl(u) {
-  if (!u) return '';
-  const p = String(u).split('/').filter(Boolean);
-  return p[p.length - 1] || '';
-}
-async function pool(items, worker, conc) {
-  let i = 0; const out = [];
-  const run = async () => {
-    while (i < items.length) {
-      const k = i++;
-      try { out[k] = await worker(items[k]); } catch (e) { out[k] = null; }
-    }
-  };
-  await Promise.all(Array.from({ length: conc }, run));
-  return out;
-}
-async function getPages(ep, cat, page) {
-  const q = `/mosalsalat` && '';
-  const url = `${BASE}/${ep}?page=${page}&category=${cat}`;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try { return await getJson(url); }
-    catch (e) { await sleep(700 * (attempt + 1)); }
-  }
-  return null;
+function slugFromUrl(url) {
+  if (!url) return '';
+  const parts = String(url).split('/').filter(Boolean);
+  return parts[parts.length - 1] || '';
 }
 
-(async () => {
-  const html = await getHtml(BASE + '/mosalsalat');
+function parseLabels(html) {
+  if (typeof html !== 'string' || !html.trim()) throw new Error('category page is empty');
   const labels = [];
   const re = /for="category-([a-z0-9-]+)"[\s\S]{0,200}?<\/span>([^<]{1,60})<\/label>/g;
-  let m;
-  while ((m = re.exec(html))) if (m[1] !== 'all') labels.push([m[1], m[2].trim()]);
-  console.log('categories:', labels.length);
-
-  // 1) probe page counts per section
-  const probes = [];
-  for (const [slug] of labels) for (const ep of ['mosalsalat', 'aflam']) probes.push({ slug, ep });
-  const probeRes = await pool(probes, async (p) => {
-    const j = await getPages(p.ep, p.slug, 1);
-    return { ...p, last: ((j && j.pagination && j.pagination.last_page) || 1), rows: ((j && j.videos) || []).length };
-  }, CONC);
-  const jobs = probeRes.filter(Boolean);
-  const totalPages = jobs.reduce((s, j) => s + j.last, 0);
-  console.log('page jobs needed:', jobs.length, '| total pages:', totalPages);
-
-  // 2) walk every page
-  const items = {};   // slug -> Set(category index)
-  const counts = {};  // category -> n
-  let done = 0;
-  const all = [];
-  for (const j of jobs) for (let p = 1; p <= j.last; p++) all.push({ ...j, page: p });
-  await pool(all, async (t) => {
-    const j = await getPages(t.ep, t.slug, t.page);
-    const vids = (j && j.videos) || [];
-    const gi = labels.findIndex(([s]) => s === t.slug);
-    for (const v of vids) {
-      const slug = slugFromUrl(v.url);
-      if (!slug) continue;
-      (items[slug] = items[slug] || new Set()).add(gi);
-      counts[t.slug] = (counts[t.slug] || 0) + 1;
+  let match;
+  while ((match = re.exec(html))) {
+    const slug = match[1];
+    const label = match[2].trim();
+    if (slug !== 'all') {
+      if (!label) throw new Error(`category ${slug} has an empty label`);
+      labels.push([slug, label]);
     }
-    done++;
-    if (done % 100 === 0) console.log('  pages done:', done, '/', all.length);
-  }, CONC);
+  }
+  if (!labels.length) throw new Error('no categories were parsed from the category page');
+  const seen = new Set();
+  for (const [slug] of labels) {
+    if (seen.has(slug)) throw new Error(`duplicate category slug ${slug}`);
+    seen.add(slug);
+  }
+  return labels;
+}
+
+function atomicWriteJson(file, value) {
+  const serialized = JSON.stringify(value);
+  const temp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(temp, serialized, { flag: 'wx' });
+    fs.renameSync(temp, file);
+  } finally {
+    try { fs.unlinkSync(temp); } catch (e) { /* renamed or never created */ }
+  }
+  return Buffer.byteLength(serialized);
+}
+
+async function fetchLabels(getHtmlImpl, base, attempts = 3) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try { return parseLabels(await getHtmlImpl(base + '/mosalsalat')); }
+    catch (e) {
+      lastError = e;
+      if (attempt + 1 < attempts) await sleep(250 * (attempt + 1));
+    }
+  }
+  throw new Error(`category page failed after ${attempts} attempt(s): ${lastError && lastError.message || 'unknown error'}`);
+}
+
+async function buildGenres(options = {}) {
+  const base = String(options.base || BASE).replace(/\/+$/, '');
+  const getJsonImpl = options.getJsonImpl || getJson;
+  const getHtmlImpl = options.getHtmlImpl || getHtml;
+  const groupConcurrency = Math.max(1, Math.floor(Number(options.groupConcurrency) || 2));
+  const pageConcurrency = Math.max(1, Math.floor(Number(options.pageConcurrency) || 2));
+  const attempts = Math.max(1, Math.floor(Number(options.attempts) || 4));
+  const retryDelay = Math.max(0, Number(options.retryDelay ?? 700));
+  const onProgress = options.onProgress || (message => console.log('  ' + message));
+
+  const labels = await fetchLabels(getHtmlImpl, base, options.htmlAttempts || 3);
+  const jobs = labels.flatMap(([slug, label]) => ['mosalsalat', 'aflam'].map(ep => ({ slug, label, ep })));
+  onProgress(`categories: ${labels.length}; category/section scans: ${jobs.length}`);
+
+  const completed = await mapLimitFailFast(jobs, async job => {
+    const label = `${job.ep}/${job.slug}`;
+    const scan = await scanListing({
+      label,
+      fetchPage: page => getJsonImpl(
+        `${base}/${job.ep}?page=${page}&category=${encodeURIComponent(job.slug)}`,
+        `${base}/${job.ep}`,
+      ),
+      keyOf: row => slugFromUrl(row && row.url),
+      concurrency: pageConcurrency,
+      attempts,
+      retryDelay,
+      onProgress,
+    });
+    return { ...job, slugs: scan.rows.map(row => slugFromUrl(row && row.url)), rowCount: scan.rowCount };
+  }, groupConcurrency);
+
+  // Re-read the category controls after all page scans. A category list that moved
+  // during the census is not a safe basis for numeric category indexes.
+  const labelsAfter = await fetchLabels(getHtmlImpl, base, options.htmlAttempts || 3);
+  if (JSON.stringify(labelsAfter) !== JSON.stringify(labels)) {
+    throw new Error('category labels changed during the scan; existing genres snapshot was not changed');
+  }
+
+  const items = {};
+  const counts = {};
+  const labelIndex = new Map(labels.map(([slug], index) => [slug, index]));
+  for (const job of completed) {
+    const index = labelIndex.get(job.slug);
+    if (!Number.isInteger(index)) throw new Error(`category index disappeared for ${job.slug}`);
+    counts[job.slug] = (counts[job.slug] || 0) + job.rowCount;
+    for (const slug of job.slugs) {
+      (items[slug] = items[slug] || new Set()).add(index);
+    }
+  }
 
   const compact = {};
-  for (const [slug, set] of Object.entries(items)) compact[slug] = [...set].sort((a, b) => a - b).join(',');
-  const out = { labels, items: compact, counts, built: new Date().toISOString() };
-  const p = path.join(__dirname, 'genres.json');
-  fs.writeFileSync(p, JSON.stringify(out));
-  console.log('genres written:', p, '| titles tagged:', Object.keys(compact).length, '| size:', (fs.statSync(p).size / 1024).toFixed(0) + 'KB');
-  console.log('per category:', Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, v]) => k + ':' + v).join(' '));
-})().catch((e) => { console.error('ERR', e.message); process.exit(1); });
+  for (const [slug, set] of Object.entries(items)) {
+    compact[slug] = [...set].sort((a, b) => a - b).join(',');
+  }
+  return { labels, items: compact, counts, built: new Date().toISOString() };
+}
+
+async function refreshGenres(options = {}) {
+  const output = options.output || path.join(__dirname, 'genres.json');
+  const snapshot = await buildGenres(options);
+  const bytes = atomicWriteJson(output, snapshot);
+  return { snapshot, output, bytes };
+}
+
+async function main() {
+  const started = Date.now();
+  const { snapshot, output, bytes } = await refreshGenres();
+  console.log(`genres written: ${output} | titles tagged: ${Object.keys(snapshot.items).length} | size: ${(bytes / 1024).toFixed(0)}KB`);
+  console.log(`per category: ${Object.entries(snapshot.counts).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([key, value]) => key + ':' + value).join(' ')}`);
+  console.log(`completed in ${((Date.now() - started) / 1000).toFixed(1)}s`);
+}
+
+if (require.main === module) {
+  main().catch(error => {
+    console.error('Genre refresh aborted; existing snapshot was not changed:', error && error.stack || error);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { slugFromUrl, parseLabels, atomicWriteJson, buildGenres, refreshGenres };

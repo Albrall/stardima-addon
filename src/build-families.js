@@ -1,50 +1,135 @@
-// Groups duplicate uploads ("versions") of the same work into one entry.
-//  1. walks the site's language filter (dub/sub) -> knows which upload is dubbed
-//     and which is subbed
-//  2. groups titles with the same name + year whose descriptions match
-//     (identical re-uploads like the 4x "أليس في بلاد العجائب"), and keeps
-//     genuinely different works apart ("السنافر" 1981 vs 2021 vs two films)
-//  3. for series it maps episodes across versions by (season, episode)
-// Output: families.json
+// Builds duplicate-upload families from complete language-filter scans and
+// verified series metadata. Existing families.json is kept unless every scan succeeds.
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { getJson, BASE, normTitle, getSeriesMeta } = require('./lib/stardima');
+const { scanListing, mapLimitFailFast } = require('./lib/paginated-scan');
 
 const OUT = path.join(__dirname, 'families.json');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const CONC = 6;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function page(ep, p, extra) {
-  const url = `${BASE}/${ep}?page=${p}${extra || ''}`;
-  for (let a = 0; a < 4; a++) { try { return await getJson(url); } catch (e) { await sleep(500 * (a + 1)); } }
-  return null;
+function slugOf(url) {
+  const parts = String(url || '').split('/').filter(Boolean);
+  return parts[parts.length - 1] || '';
 }
-async function pool(items, worker, conc) {
-  let i = 0;
-  await Promise.all(Array.from({ length: conc }, async () => { while (i < items.length) await worker(items[i++]); }));
-}
-function slugOf(url) { const p = String(url || '').split('/').filter(Boolean); return p[p.length - 1] || ''; }
 
-// ---------- 1) language map ----------
-async function languageMap() {
-  const lang = {};
+function atomicWriteJson(file, value) {
+  const serialized = JSON.stringify(value);
+  const temp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(temp, serialized, { flag: 'wx' });
+    fs.renameSync(temp, file);
+  } finally {
+    try { fs.unlinkSync(temp); } catch (e) { /* renamed or never created */ }
+  }
+  return Buffer.byteLength(serialized);
+}
+
+function sha256(data) { return crypto.createHash('sha256').update(data).digest('hex'); }
+function readJsonSnapshot(file, label) {
+  const bytes = fs.readFileSync(file);
+  let value;
+  try { value = JSON.parse(bytes.toString('utf8')); }
+  catch (e) { throw new Error(`${label} is not valid JSON: ${e.message}`); }
+  return { file, label, hash: sha256(bytes), value };
+}
+function verifyInputsUnchanged(inputs) {
+  for (const input of inputs) {
+    const current = fs.readFileSync(input.file);
+    if (sha256(current) !== input.hash) throw new Error(`${input.label} changed during the scan; existing families snapshot was not changed`);
+  }
+}
+
+function loadInputs(options = {}) {
+  const inputs = [];
+  let titles;
+  let catalog;
+  if (options.titlesData !== undefined) titles = options.titlesData;
+  else {
+    const input = readJsonSnapshot(options.titlesPath || path.join(__dirname, 'titles.json'), 'titles.json');
+    inputs.push(input); titles = input.value;
+  }
+  if (options.catalogData !== undefined) catalog = options.catalogData;
+  else {
+    const input = readJsonSnapshot(options.catalogPath || path.join(__dirname, 'catalog-index.min.json'), 'catalog-index.min.json');
+    inputs.push(input); catalog = input.value;
+  }
+  if (!titles || typeof titles !== 'object' || Array.isArray(titles)) throw new Error('titles.json has an invalid shape');
+  if (!catalog || !Array.isArray(catalog.series && catalog.series.items) || !Array.isArray(catalog.movies && catalog.movies.items)) {
+    throw new Error('catalog-index.min.json has an invalid shape');
+  }
+  return { titles, catalog, inputs };
+}
+
+function catalogRows(catalog, titles) {
+  const rows = [];
+  const seenAcrossSections = new Set();
+  for (const [section, sec] of [['series', catalog.series], ['movies', catalog.movies]]) {
+    if (!sec.items.length) throw new Error(`${section} catalog is empty; refusing to create an incomplete families snapshot`);
+    const seen = new Set();
+    for (const item of sec.items) {
+      if (!Array.isArray(item) || typeof item[0] !== 'string' || !item[0].trim() || typeof item[1] !== 'string' || !item[1].trim()) {
+        throw new Error(`${section} catalog contains a row without a slug/title`);
+      }
+      if (seen.has(item[0])) throw new Error(`${section} catalog contains duplicate slug ${item[0]}`);
+      if (seenAcrossSections.has(item[0])) throw new Error(`catalog slug ${item[0]} appears in more than one section`);
+      seen.add(item[0]);
+      seenAcrossSections.add(item[0]);
+      rows.push({
+        slug: item[0], title: item[1], year: parseInt(item[3], 10) || 0,
+        sec: section, d: (titles[item[0]] && titles[item[0]].d) || '',
+      });
+    }
+  }
+  return rows;
+}
+
+async function buildLanguageMap(options = {}) {
+  const base = String(options.base || BASE).replace(/\/+$/, '');
+  const getJsonImpl = options.getJsonImpl || getJson;
+  const filterConcurrency = Math.max(1, Math.floor(Number(options.filterConcurrency) || 2));
+  const pageConcurrency = Math.max(1, Math.floor(Number(options.pageConcurrency) || 3));
+  const attempts = Math.max(1, Math.floor(Number(options.attempts) || 4));
+  const retryDelay = Math.max(0, Number(options.retryDelay ?? 500));
+  const onProgress = options.onProgress || (message => console.log('  ' + message));
+  const filters = [];
   for (const [ep, kind] of [['mosalsalat', 'series'], ['aflam', 'movies']]) {
-    for (const [q, label] of [['&language=dub', 'dub'], ['&language=sub', 'sub']]) {
-      const first = await page(ep, 1, q);
-      const last = ((first && first.pagination && first.pagination.last_page) || 0);
-      const pages = Array.from({ length: last }, (_, i) => i + 1);
-      let n = 0;
-      await pool(pages, async (p) => {
-        const j = p === 1 ? first : await page(ep, p, q);
-        for (const v of ((j && j.videos) || [])) { const s = slugOf(v.url); if (s) { lang[s] = label; n++; } }
-      }, CONC);
-      console.log(`  language ${label} (${kind}): ${last} pages, ${n} titles`);
+    for (const language of ['dub', 'sub']) filters.push({ ep, kind, language });
+  }
+
+  const scans = await mapLimitFailFast(filters, async filter => {
+    const label = `language ${filter.language} (${filter.kind})`;
+    const scan = await scanListing({
+      label,
+      fetchPage: page => getJsonImpl(`${base}/${filter.ep}?page=${page}&language=${filter.language}`, `${base}/${filter.ep}`),
+      keyOf: row => slugOf(row && row.url),
+      concurrency: pageConcurrency,
+      attempts,
+      retryDelay,
+      onProgress,
+    });
+    onProgress(`${label}: complete (${scan.rowCount} titles, ${scan.lastPage} pages)`);
+    return { ...filter, scan };
+  }, filterConcurrency);
+
+  const lang = {};
+  for (const { language, scan } of scans) {
+    for (const row of scan.rows) {
+      const slug = slugOf(row && row.url);
+      if (!slug) throw new Error('language scan returned a row without a usable slug');
+      const prior = lang[slug];
+      if (prior && prior !== language) {
+        throw new Error(`language filters conflict for ${slug} (${prior}/${language}); refusing an ambiguous map`);
+      }
+      lang[slug] = language;
     }
   }
   return lang;
 }
 
-// ---------- 2) duplicate detection ----------
+// ---------- duplicate detection ----------
 const MARKERS = [
   [/مصري(?:ة|ه)?/, '🇪🇬 مصري'],
   [/فصحى/, '🇸🇦 فصيح'],
@@ -55,115 +140,192 @@ const MARKERS = [
   [/النسخة الثالثة/, 'نسخة 3'],
   [/النسخة الرابعة/, 'نسخة 4'],
 ];
-function normTitleKey(t) {
-  return normTitle(String(t).replace(/[\(\)\[\]«»"'،,:؛!؟.\-–—]/g, ' ')).replace(/\s+/g, ' ').trim();
-}
-function descTokens(d) {
-  return new Set(normTitle(d || '').replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter((t) => t.length >= 3));
-}
-function jaccard(a, b) {
-  if (!a.size || !b.size) return 0;
-  let inter = 0; for (const t of a) if (b.has(t)) inter++;
-  return inter / (a.size + b.size - inter);
+function normTitleKey(title) {
+  return normTitle(String(title).replace(/[\(\)\[\]«»"'،,:؛!؟.\-–—]/g, ' ')).replace(/\s+/g, ' ').trim();
 }
 function labelFor(slug, title, lang) {
   const parts = [];
-  for (const [re, label] of MARKERS) if (re.test(title)) parts.push(label);
-  const l = lang[slug];
-  if (l === 'sub' && !parts.some((p) => /مترجم|فصيح|مصري/.test(p))) parts.push('E مترجم');
-  else if (l === 'dub' && !parts.some((p) => /مدبلج|فصيح|مصري|كاملة/.test(p))) parts.push('🇸🇦 مدبلج');
+  for (const [regex, label] of MARKERS) if (regex.test(title)) parts.push(label);
+  const language = lang[slug];
+  if (language === 'sub' && !parts.some(part => /مترجم|فصيح|مصري/.test(part))) parts.push('E مترجم');
+  else if (language === 'dub' && !parts.some(part => /مدبلج|فصيح|مصري|كاملة/.test(part))) parts.push('🇸🇦 مدبلج');
   if (!parts.length) parts.push('نسخة');
   return [...new Set(parts)].join(' · ');
 }
 
-(async () => {
-  const titles = JSON.parse(fs.readFileSync(path.join(__dirname, 'titles.json'), 'utf8'));
-  const cat = JSON.parse(fs.readFileSync(path.join(__dirname, 'catalog-index.min.json'), 'utf8'));
-  const rows = [];
-  for (const sec of ['series', 'movies']) for (const it of cat[sec].items) {
-    rows.push({ slug: it[0], title: it[1], year: parseInt(it[3], 10) || 0, sec, d: (titles[it[0]] || {}).d || '' });
-  }
-  console.log(`scanning ${rows.length} titles for duplicate uploads`);
-  console.log('walking the language filter...');
-  const lang = await languageMap();
-  fs.writeFileSync(path.join(__dirname, 'lang-map.json'), JSON.stringify(lang));
-  console.log(`  language known for ${Object.keys(lang).length} titles`);
-
-  // group by normalised title + year, then split by description similarity
+function buildDuplicateGroups(rows) {
   const buckets = {};
-  for (const r of rows) {
-    const k = normTitleKey(r.title) + '|' + (r.year || '');
-    (buckets[k] = buckets[k] || []).push(r);
+  for (const row of rows) {
+    const key = normTitleKey(row.title) + '|' + (row.year || '');
+    (buckets[key] = buckets[key] || []).push(row);
   }
   const groups = [];
-  for (const k of Object.keys(buckets)) {
-    const list = buckets[k];
+  for (const list of Object.values(buckets)) {
     if (list.length < 2) continue;
     const used = new Set();
-    for (const r of list) {
-      if (used.has(r.slug)) continue;
-      const fam = [r]; used.add(r.slug);
-      const t1 = descTokens(r.d);
-      for (const o of list) {
-        if (used.has(o.slug) || o.sec !== r.sec) continue;
-        // Exact title + year + section is already strong evidence of a re-upload:
-        // some uploaders write their own blurb, so description similarity alone
-        // missed cases like "الأسد الملك (1994)" twice with two different texts.
-        // Year difference is what keeps genuinely different works apart
-        // (السنافر 1981 series vs 2011/2025 films), and that is handled by the bucket key.
-        const descSame = (r.d && o.d && normTitle(r.d).slice(0, 90) === normTitle(o.d).slice(0, 90)) || jaccard(t1, descTokens(o.d)) >= 0.75;
-        const same = descSame || true;
-        if (same) { fam.push(o); used.add(o.slug); }
+    for (const row of list) {
+      if (used.has(row.slug)) continue;
+      const family = [row];
+      used.add(row.slug);
+      for (const other of list) {
+        if (used.has(other.slug) || other.sec !== row.sec) continue;
+        // The normalized title, year, and section form the family key. Descriptions
+        // vary across uploaders, so they must not split otherwise identical entries.
+        family.push(other);
+        used.add(other.slug);
       }
-      if (fam.length > 1) groups.push({ sec: r.sec, title: r.title, year: r.year, members: fam });
+      if (family.length > 1) groups.push({ sec: row.sec, title: row.title, year: row.year, members: family });
     }
   }
-  console.log(`duplicate families found: ${groups.length} (covering ${groups.reduce((s, g) => s + g.members.length, 0)} entries)`);
+  return groups;
+}
 
-  const memberOf = {}, families = {};
-  for (const g of groups) {
-    const scored = g.members.map((m) => ({ m, lang: lang[m.slug] || '' }));
-    scored.sort((a, b) => (a.lang === 'dub' ? -1 : 0) - (b.lang === 'dub' ? -1 : 0));
-    const primary = scored[0].m;
-    const seenLabel = new Map();
-    const members = scored.map(({ m }) => {
-      let label = labelFor(m.slug, m.title, lang);
-      const n = (seenLabel.get(label) || 0) + 1;   // identical uploads: same version, marked as extra copy
-      seenLabel.set(label, n);
-      if (n > 1) label = (label ? label + ' · ' : '') + 'نسخة ' + n;
-      return { slug: m.slug, label, year: m.year };
-    });
-    families[primary.slug] = { sec: g.sec, title: g.title, year: g.year, members };
-    for (const m of g.members) memberOf[m.slug] = primary.slug;
-  }
-
-  // episode mapping for series families (same episode in each edition)
-  const seriesFams = Object.keys(families).filter((p) => families[p].sec === 'series');
-  console.log(`building episode maps for ${seriesFams.length} series families...`);
-  const epMaps = {};
-  let done = 0;
-  await pool(seriesFams, async (primary) => {
-    const f = families[primary];
-    const map = {};
-    for (const m of f.members) {
-      try {
-        const mm = await getSeriesMeta(m.slug);
-        for (const v of (mm.videos || [])) {
-          const key = (v.season || 1) + ':' + (v.episode || 1);
-          (map[key] = map[key] || []).push([m.slug, v.episodeId]);
+async function getCompleteSeriesMeta(slug, getSeriesMetaImpl, options) {
+  let lastError;
+  for (let attempt = 0; attempt < options.metaAttempts; attempt++) {
+    try {
+      const meta = await getSeriesMetaImpl(slug, { strict: true });
+      if (!meta || !Array.isArray(meta.videos) || meta.videos.length === 0) {
+        throw new Error('series metadata has no episodes');
+      }
+      const seen = new Set();
+      const seenEpisodeIds = new Set();
+      for (const video of meta.videos) {
+        const season = Number(video.season);
+        const episode = Number(video.episode);
+        const id = String(video.episodeId || String(video.id || '').split(':').pop() || '').trim();
+        if (!Number.isSafeInteger(season) || season < 1 || !Number.isSafeInteger(episode) || episode < 1 || !/^\d+$/.test(id)) {
+          throw new Error('series metadata contains an episode without a valid season, number, or numeric ID');
         }
-      } catch (e) { /* skip member */ }
+        const key = `${season}:${episode}`;
+        if (seen.has(key)) throw new Error(`series metadata contains duplicate episode ${key}`);
+        if (seenEpisodeIds.has(id)) throw new Error(`series metadata reuses episode ID ${id}`);
+        seen.add(key);
+        seenEpisodeIds.add(id);
+      }
+      return meta;
+    } catch (e) {
+      lastError = e;
+      if (attempt + 1 < options.metaAttempts && options.retryDelay) await sleep(options.retryDelay * (attempt + 1));
     }
-    if (Object.keys(map).length) epMaps[primary] = map;
-    if (++done % 5 === 0) process.stdout.write(`\r  episode maps: ${done}/${seriesFams.length}   `);
-  }, 3);
-  console.log(`\n  episode maps built: ${Object.keys(epMaps).length}`);
+  }
+  throw new Error(`series metadata ${slug} failed after ${options.metaAttempts} attempt(s): ${lastError && lastError.message || 'unknown error'}`);
+}
 
-  const out = { families, memberOf, epMap: epMaps, lang, built: new Date().toISOString() };
-  fs.writeFileSync(OUT, JSON.stringify(out));
-  console.log(`families.json written (${(fs.statSync(OUT).size / 1024).toFixed(0)} KB)`);
+async function buildFamilies(options = {}) {
+  const { titles, catalog, inputs } = loadInputs(options);
+  const rows = catalogRows(catalog, titles);
+  const getSeriesMetaImpl = options.getSeriesMetaImpl || getSeriesMeta;
+  const metaConcurrency = Math.max(1, Math.floor(Number(options.metaConcurrency) || 3));
+  const metaAttempts = Math.max(1, Math.floor(Number(options.metaAttempts) || 3));
+  const retryDelay = Math.max(0, Number(options.retryDelay ?? 500));
+  const onProgress = options.onProgress || (message => console.log('  ' + message));
+
+  onProgress(`scanning ${rows.length} titles for duplicate uploads`);
+  const lang = await buildLanguageMap({ ...options, onProgress });
+  onProgress(`language known for ${Object.keys(lang).length} titles`);
+
+  const groups = buildDuplicateGroups(rows);
+  onProgress(`duplicate families found: ${groups.length} (covering ${groups.reduce((sum, group) => sum + group.members.length, 0)} entries)`);
+
+  const memberOf = {};
+  const families = {};
+  for (const group of groups) {
+    const scored = group.members.map(member => ({ member, language: lang[member.slug] || '' }));
+    scored.sort((a, b) => (a.language === 'dub' ? -1 : 0) - (b.language === 'dub' ? -1 : 0));
+    const primary = scored[0].member;
+    const seenLabel = new Map();
+    const members = scored.map(({ member }) => {
+      let label = labelFor(member.slug, member.title, lang);
+      const count = (seenLabel.get(label) || 0) + 1;
+      seenLabel.set(label, count);
+      if (count > 1) label = (label ? label + ' · ' : '') + 'نسخة ' + count;
+      return { slug: member.slug, label, year: member.year };
+    });
+    if (new Set(members.map(member => member.slug)).size !== members.length) {
+      throw new Error(`duplicate member in family ${primary.slug}`);
+    }
+    families[primary.slug] = { sec: group.sec, title: group.title, year: group.year, members };
+    for (const member of group.members) memberOf[member.slug] = primary.slug;
+  }
+
+  const seriesFamilies = Object.keys(families).filter(primary => families[primary].sec === 'series');
+  onProgress(`building episode maps for ${seriesFamilies.length} series families`);
+  let done = 0;
+  const builtMaps = await mapLimitFailFast(seriesFamilies, async primary => {
+    const family = families[primary];
+    const map = {};
+    for (const member of family.members) {
+      const meta = await getCompleteSeriesMeta(member.slug, getSeriesMetaImpl, { metaAttempts, retryDelay });
+      for (const video of meta.videos) {
+        const season = Number(video.season);
+        const episode = Number(video.episode);
+        const episodeId = String(video.episodeId || String(video.id || '').split(':').pop() || '').trim();
+        const key = `${season}:${episode}`;
+        (map[key] = map[key] || []).push([member.slug, episodeId]);
+      }
+    }
+    if (!Object.keys(map).length) throw new Error(`series family ${primary} has no verified episode map`);
+    done++;
+    onProgress(`episode maps: ${done}/${seriesFamilies.length}`);
+    return [primary, map];
+  }, metaConcurrency);
+  const epMaps = Object.fromEntries(builtMaps);
+
+  for (const [primary, map] of Object.entries(epMaps)) {
+    const members = new Set(families[primary].members.map(member => member.slug));
+    for (const [episode, entries] of Object.entries(map)) {
+      if (!/^\d+:\d+$/.test(episode) || !Array.isArray(entries) || !entries.length) {
+        throw new Error(`invalid episode map for ${primary}/${episode}`);
+      }
+      for (const entry of entries) {
+        if (!members.has(entry[0]) || !entry[1]) throw new Error(`episode map references an invalid member for ${primary}/${episode}`);
+      }
+    }
+  }
+
+  verifyInputsUnchanged(inputs);
+  return { families, memberOf, epMap: epMaps, lang, built: new Date().toISOString() };
+}
+
+async function refreshFamilies(options = {}) {
+  const output = options.output || OUT;
+  // Keep the historical lang-map.json output for scripts that consume it; the
+  // embedded families snapshot also carries the same map for Worker runtime use.
+  const langOutput = options.langOutput === false ? null
+    : options.langOutput || (output === OUT ? path.join(__dirname, 'lang-map.json') : null);
+  const snapshot = await buildFamilies(options);
+  const bytes = atomicWriteJson(output, snapshot);
+  if (langOutput) atomicWriteJson(langOutput, snapshot.lang);
+  return { snapshot, output, bytes, langOutput };
+}
+
+async function main() {
+  const started = Date.now();
+  const { snapshot, output, bytes, langOutput } = await refreshFamilies();
+  console.log(`families.json written (${(bytes / 1024).toFixed(0)} KB): ${output}`);
+  if (langOutput) console.log(`language map written: ${langOutput}`);
+  console.log(`families: ${Object.keys(snapshot.families).length} · episode maps: ${Object.keys(snapshot.epMap).length}`);
+  console.log(`completed in ${((Date.now() - started) / 1000).toFixed(1)}s`);
   console.log('\n--- samples ---');
-  Object.entries(families).slice(0, 10).forEach(([p, f]) => {
-    console.log(`  ${f.title.slice(0, 28)} [${f.sec}] -> ${f.members.map((m) => m.slug.slice(0, 14) + ' (' + m.label + ')').join(' | ')}`);
+  Object.entries(snapshot.families).slice(0, 10).forEach(([primary, family]) => {
+    console.log(`  ${family.title.slice(0, 28)} [${family.sec}] -> ${family.members.map(member => member.slug.slice(0, 14) + ' (' + member.label + ')').join(' | ')}`);
   });
-})().catch((e) => { console.error('ERR', e.stack || e.message); process.exit(1); });
+}
+
+if (require.main === module) {
+  main().catch(error => {
+    console.error('Family refresh aborted; existing snapshot was not changed:', error && error.stack || error);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = {
+  slugOf,
+  atomicWriteJson,
+  loadInputs,
+  buildLanguageMap,
+  buildDuplicateGroups,
+  buildFamilies,
+  refreshFamilies,
+};

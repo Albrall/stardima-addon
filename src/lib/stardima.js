@@ -207,6 +207,8 @@ function normTitle(t) {
   let x = t || '';
   try { x = x.normalize('NFKC'); } catch (e) { /* no-op */ } // presentation forms -> base letters
   return x
+    // Treat Arabic-Indic, Eastern Arabic-Indic (Persian), and Western digits alike in search keys.
+    .replace(/[٠-٩۰-۹]/g, (d) => String(d.codePointAt(0) - (d >= '۰' ? 0x06f0 : 0x0660)))
     .replace(/[\u064B-\u0652\u0670\u0640]/g, '')
     .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ؤ/g, 'و')
     .replace(/ئ/g, 'ي').replace(/ة/g, 'ه')
@@ -322,7 +324,7 @@ async function searchCatalog(query) {
 // ---- META (series) ----
 // show page -> title/desc/poster + first episode play link
 // player page -> season ids -> /series/season/{id} -> episodes
-async function getSeriesMeta(slug, { signal } = {}) {
+async function getSeriesMeta(slug, { signal, strict = false } = {}) {
   const showHtml = await getHtml('/tvshow/' + slug, undefined, signal);
   if (!metaContent(showHtml, 'og:title') && !/<title[^>]*>[^<]+<\/title>/i.test(showHtml)) {
     throw new Error('invalid source metadata page');
@@ -333,6 +335,7 @@ async function getSeriesMeta(slug, { signal } = {}) {
   // first episode player link
   const playLink = showHtml.match(/\/tvshow\/[a-z0-9-]+\/play\/(\d+)/i);
   const firstEpId = playLink ? playLink[1] : null;
+  if (strict && !firstEpId) throw new Error('series metadata page has no first episode link');
 
   const meta = {
     id: 'series:' + slug,
@@ -358,14 +361,18 @@ async function getSeriesMeta(slug, { signal } = {}) {
   // de-dupe, keep order
   const uniq = []; const sSeen = new Set();
   for (const s of seasons) { if (!sSeen.has(s.id)) { sSeen.add(s.id); uniq.push(s); } }
+  if (strict && !uniq.length) throw new Error('series metadata page has no seasons');
   meta.seasonIds = uniq.map((s) => s.id);
 
   // Fetch seasons in bounded parallel batches, retaining the source's order.
   const seasonVideos = await mapLimit(uniq, 4, async (s, index) => {
     let epData;
     try { epData = await getJson('/series/season/' + s.id + '?X-Requested-With=XMLHttpRequest', BASE + '/tvshow/' + slug + '/play/' + firstEpId, signal); }
-    catch (e) { if (signal?.aborted) throw e; return []; }
-    const eps = (epData && epData.episodes) || [];
+    catch (e) { if (signal?.aborted || strict) throw e; return []; }
+    if (strict && (!epData || !Array.isArray(epData.episodes) || !epData.episodes.length)) {
+      throw new Error('series season ' + s.id + ' has no episode list');
+    }
+    const eps = (epData && Array.isArray(epData.episodes) && epData.episodes) || [];
     const numMatch = (s.label || '').match(/(\d+)/);
     const sNum = numMatch ? parseInt(numMatch[1], 10) : index + 1;
     return eps.map(ep => ({

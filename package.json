@@ -1,6 +1,6 @@
 {
   "name": "krtoon-zaman-addon",
-  "version": "3.12.0",
+  "version": "3.13.0",
   "private": true,
   "type": "module",
   "description": "Arabic cartoons and anime catalog/stream addon for Stremio and Nuvio",
@@ -11,6 +11,7 @@
     "check": "node --check serve-worker.js && node --check worker-addon.js",
     "test": "node --test tools/unit-test.js tools/playback-integration-test.js",
     "census:dima": "node tools/census-dima.js",
+    "refresh:catalogs": "node src/build-index.js && node tools/census-dima.js",
     "audit:dima": "node tools/audit-dima.js",
     "smoke:playback": "node tools/playback-smoke.js",
     "smoke": "node tools/container-smoke.js"

@@ -4,6 +4,7 @@
 // search the unpacked + raw HTML for an HLS (.m3u8) or progressive (.mp4) URL.
 
 const { unpackAll } = require('./unpacker');
+const { fetchAllowed } = require('./safe-fetch');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
@@ -44,14 +45,6 @@ function extractCandidates(blob) {
   return found;
 }
 
-// fetch with a hard timeout so a hung embed fails fast (caller can retry/next server)
-async function fetchT(url, opts = {}, ms = 12000) {
-  const ctrl = new AbortController();
-  const to = setTimeout(() => ctrl.abort(), ms);
-  try { return await fetch(url, { ...opts, signal: ctrl.signal }); }
-  finally { clearTimeout(to); }
-}
-
 // Some hosts (Goodstream via strema.top) hand back a tiny "validating" page with
 // a form that must be POSTed before the real player HTML is returned.
 function parseForm(html) {
@@ -76,16 +69,16 @@ async function submitForm(pageUrl, html, ms = 15000) {
   const body = Object.entries(f.fields)
     .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
   try {
-    const res = await fetchT(action, {
+    const fetched = await fetchAllowed(action, {
       method: 'POST',
       headers: {
         'User-Agent': UA, 'Referer': pageUrl, 'Accept': '*/*',
         'Content-Type': 'application/x-www-form-urlencoded',
       },
-      body, redirect: 'follow',
+      body,
     }, ms);
-    if (!res || !res.ok) return null;
-    return { html: await res.text(), url: res.url || action };
+    if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
+    return { html: await fetched.response.text(), url: fetched.url };
   } catch (e) { return null; }
 }
 
@@ -135,12 +128,12 @@ async function resolveHostInner(embedUrl, depth) {
   if (!embedUrl || depth > 2) return null;
   let html, effective = embedUrl;
   try {
-    const res = await fetchT(embedUrl, {
+    const fetched = await fetchAllowed(embedUrl, {
       headers: { 'User-Agent': UA, 'Referer': 'https://v2.hyperwatching.com/', 'Accept-Language': 'en-US,en;q=0.9' },
-      redirect: 'follow',
     }, 12000);
-    html = await res.text();
-    effective = res.url || embedUrl;
+    if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
+    html = await fetched.response.text();
+    effective = fetched.url;
   } catch (e) { return null; }
 
   // 1) straight extraction (includes unpacking any packer)

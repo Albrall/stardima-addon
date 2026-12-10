@@ -1,0 +1,55 @@
+name: Safely refresh catalog snapshots (non-production branch)
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Refuse to touch production
+        if: github.ref == 'refs/heads/main'
+        run: |
+          echo "::error::Run catalog refreshes from the active work branch, never main."
+          exit 1
+
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Refresh complete Stardima and Dima catalogs
+        run: npm run refresh:catalogs
+
+      - name: Refresh genre and version-family snapshots
+        run: |
+          node src/build-genres.js
+          node src/build-families.js
+
+      - name: Rebuild addon and run offline Dima audit
+        run: |
+          node src/build-worker.js
+          npm run audit:dima
+          npm test
+          npm run check
+
+      - name: Commit snapshots to this branch only
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/catalog-index.min.json src/dima-library.json src/genres.json src/families.json src/lang-map.json docs/dima-census.json docs/dima-audit.json worker-addon.js
+          if git diff --cached --quiet; then
+            echo "No catalog snapshot changes to commit."
+          else
+            git commit -m "chore(data): safely refresh catalog snapshots"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi

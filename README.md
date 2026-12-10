@@ -1,6 +1,6 @@
 # 🌟 كرتون زمان | Krtoon Zaman — Stremio & Nuvio Addon
 
-[![Version](https://img.shields.io/badge/version-v3.11.0-blue.svg)](https://github.com/Albrall/stardima-addon/releases)
+[![Version](https://img.shields.io/badge/version-v3.13.0-blue.svg)](https://github.com/Albrall/stardima-addon/releases)
 [![Cloudflare Workers](https://img.shields.io/badge/deployed_on-Cloudflare_Workers-orange.svg)](https://workers.cloudflare.com)
 [![CI/CD](https://github.com/Albrall/stardima-addon/actions/workflows/deploy.yml/badge.svg)](https://github.com/Albrall/stardima-addon/actions/workflows/deploy.yml)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-green.svg)](https://nodejs.org)
@@ -22,6 +22,7 @@
 > 💡 **وضع التقسيم للأجهزة القديمة (Chunked Mode):**  
 > إذا كنت تستخدم جهاز تلفزيون قديم أو شاشة بمواصفات متواضعة تواجه صعوبة في تحميل القوائم الكاملة، يمكنك استخدام رابط وضع التقسيم:  
 > `https://krtoonzaman.albranmaze7.workers.dev/manifest.json?mode=chunked`
+> اختبار الخادم يؤكد أن صفحات المسلسلات المقسمة (حتى 450 بطاقة للصفحة) تغطي نفس الأعمال الموجودة في القائمة الكاملة. لم يُختبر تطبيق Nuvio نفسه على جهاز تلفزيون؛ لذلك لا يتغير الوضع الافتراضي قبل التحقق على جهازك.
 
 ---
 
@@ -31,8 +32,8 @@
 - 📺 **تقديم وترجيع سلس على الشاشات والتلفزيون (Smooth Seeking):** دعم كامل لطلبات `Range` وإعادة التوجيه المباشر `HTTP 307` لملفات MP4 لتفادي بطء المشغل أو إعادة فك الروابط عند التقديم والترجيع.
 - 📚 **مكتبة كرتون ضخمة:** أكثر من **2250+ مسلسل** وأكثر من **1590+ فيلم** كرتون وأنيمي كلاسيكي وحديث.
 - 🎯 **تصنيفات وفلاتر منوعة:** تصفح حسب التصنيف (أكشن، مغامرات، كوميديا، خيال علمي، كلاسيكيات قبل عام 2000، وغيرها) بالإضافة إلى قوائم (الأحدث، العرض اليومي، HD، والأعلى مشاهدة).
-- 🎬 **دقة عالية ومصادر متعددة:** فحص لحظي ومستمر لسيرفرات التشغيل لتقديم السيرفر الأسرع والأنسب، مع دعم أعمال مختارة بجودة Full HD 1080p عبر مصدر جي كرتون (`jcartoon`).
-- 🛡️ **أمان واستقرار عالي:** وكيل وسائط (Proxy) محمي بنظام النطاقات المسموحة (Allowlist) لمنع الاستغلال، مع إدارة ذكية للذاكرة المخبأة (LRU Cache).
+- 🎬 **دقة عالية ومصادر متعددة:** فحص لحظي ومستمر لسيرفرات التشغيل لتقديم السيرفر الأسرع والأنسب، مع دعم أعمال مختارة بجودة Full HD 1080p عبر مصدر جي كرتون (`jcartoon`). قوائم HLS السحابية تترك اختيار الجودة تلقائيًا للمشغّل؛ يمكن طلب أعلى دقة صراحةً عند الحاجة.
+- 🛡️ **أمان واستقرار عالي:** وكيل وسائط (Proxy) محمي بنظام النطاقات المسموحة (Allowlist) لمنع الاستغلال، مع إدارة ذاكرة LRU حقيقية تحتفظ بالعناصر المستخدمة حديثًا. الفحوص العميقة واختبار التنبيه الإداري يتطلبان رمز وصول ولا يُتاحان للعامة.
 - 🔄 **نشر سحابي وتحديثات آلية (CI/CD):** بمجرد دمج التعديلات في فرع `main`، تقوم خوادم GitHub Actions باختبار الأكواد، وبناء الحزمة، وتحديث Cloudflare Workers تلقائياً مع إصدار نسخة GitHub Release جديدة.
 
 ---
@@ -95,6 +96,12 @@ node src/build-worker.js
 ```
 يتم دمج ملفات `src/` مع الفهرس وإنشاء ملف الحزمة الجاهز للنشر `worker-addon.js`.
 
+### 4. تحديث الفهارس العامة بأمان
+```bash
+npm run refresh:catalogs
+```
+يمسح صفحات ستارديما وديما كاملة، ويرفض الكتابة عند فشل صفحة أو تغيّر إجمالي الصفحات/العناصر. للتحديث عبر GitHub Actions استخدم `Safely refresh catalog snapshots` من فرع العمل؛ يرفض التشغيل على `main` ولا ينشر إلى الإنتاج.
+
 ---
 
 ## التحقق من موثوقية التشغيل
@@ -119,6 +126,8 @@ node src/build-worker.js
 > **المتغيرات السرية المطلوبة (Repository Secrets):**
 > - `CF_API_TOKEN` أو `CF_API_TOKEN2`: توكن الوصول لـ Cloudflare Workers.
 > - `CF_ACCOUNT_ID` أو `CF_ACCOUNT_ID2`: معرّف حساب Cloudflare الخاص بك.
+
+للوصول الإداري إلى `/health?deep=1` واختبار `/alert-test`، اضبط سر Worker باسم `DIAGNOSTICS_TOKEN` ثم أرسل `Authorization: Bearer <token>`. عند عدم ضبطه تُرجع المسارات 404 ولا تشغّل الفحوص. فحص الصحة العادي والتنبيهات المجدولة لا يحتاجان هذا الرمز؛ إرسال تنبيهات GitHub ما زال يعتمد على `ALERT_GH_TOKEN` عند توفره.
 
 ### النشر عبر الحاويات (Docker & Self-Hosted)
 يمكن أيضاً تشغيل الإضافة كحاوية Docker مستقلة على أي سيرفر أو خدمة مثل ElfHosted:
