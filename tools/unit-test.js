@@ -75,6 +75,8 @@ test('Safe fetch revalidates every redirect and applies browser-style POST downg
   assert.equal(safeFetch.isAllowedProxyUrl('ftp://mixdrop.co/file'), false);
   assert.equal(safeFetch.isAllowedProxyUrl('https://user@mixdrop.co/file'), false);
   assert.equal(safeFetch.isAllowedProxyUrl('https://mixdrop.co:8443/file'), false);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://site.word.tn/video.mp4', ['site.word.tn']), true);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://not-site.word.tn/video.mp4', ['site.word.tn']), false);
 
   const callerController = new AbortController();
   const aborted = safeFetch.fetchAllowed('https://mixdrop.co/slow', { signal: callerController.signal }, 1000,

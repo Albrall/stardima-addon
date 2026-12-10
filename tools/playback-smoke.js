@@ -7,7 +7,9 @@ const require = createRequire(import.meta.url);
 const { probeMedia } = require('../src/lib/media-probe.js');
 const base = (process.env.ADDON_URL || '').replace(/\/$/, '');
 if (!/^https?:\/\//.test(base)) throw new Error('Set ADDON_URL to the instance being validated');
-const allowedHosts = [new URL(base).hostname];
+// Direct Dima backups use this CDN rather than the Worker proxy's allowlist.
+// Keep it explicit so the smoke probe can test those URLs without widening the addon proxy.
+const allowedHosts = [new URL(base).hostname, 'site.word.tn'];
 const report = { checkedAt: new Date().toISOString(), addon: base, samples: [], limitations: [
   'Media bytes and byte seeking only; no decoder/device playback test.',
   'Does not verify dub, edition, or full episode content.',
