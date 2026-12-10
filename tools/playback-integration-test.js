@@ -248,9 +248,14 @@ test('Embed proxy validates HLS redirects and rewrites URIs from the final allow
       const url = String(input);
       calls.push({ url, redirect: options.redirect, range: headerValue(options.headers, 'range') });
       if (mode === 'hls' && url === initial) return new Response(null, { status: 302, headers: { location: final } });
-      if (mode === 'hls' && url === final) return new Response(`#EXTM3U
-#EXTINF:10,
-segment.ts`, {
+      if (mode === 'hls' && url === final) return new Response([
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Arabic",URI="audio/track.m3u8"',
+        '#EXT-X-KEY:METHOD=AES-128,URI="../keys/session.key"',
+        '#EXT-X-MAP:URI="init.mp4"',
+        '#EXTINF:10,',
+        'segment.ts',
+      ].join('\n'), {
         headers: { 'content-type': 'application/vnd.apple.mpegurl' },
       });
       if (mode === 'file' && url === mediaInitial) return new Response(null, { status: 302, headers: { location: mediaFinal } });
@@ -283,11 +288,21 @@ segment.ts`, {
   assert.equal(response.status, 200);
   assert.deepEqual(calls.map(call => call.url), [initial, final]);
   assert.ok(calls.every(call => call.redirect === 'manual'));
-  const lines = (await response.text()).split('\n').filter(line => line && !line.startsWith('#'));
+  const playlistText = await response.text();
+  const lines = playlistText.split('\n').filter(line => line && !line.startsWith('#'));
   assert.equal(lines.length, 1);
   const proxied = new URL(lines[0]);
   assert.equal(Buffer.from(proxied.searchParams.get('u'), 'base64url').toString(),
     'https://stardima-s7.stardima.com.im/redirected/segment.ts');
+  const rewrittenAttributeUris = [...playlistText.matchAll(/URI="([^"]+)"/g)].map(([, uri]) => {
+    const rewritten = new URL(uri);
+    return Buffer.from(rewritten.searchParams.get('u'), 'base64url').toString();
+  });
+  assert.deepEqual(rewrittenAttributeUris, [
+    'https://stardima-s7.stardima.com.im/redirected/audio/track.m3u8',
+    'https://stardima-s7.stardima.com.im/keys/session.key',
+    'https://stardima-s7.stardima.com.im/redirected/init.mp4',
+  ], 'HLS audio, AES key, and initialization-map URIs must be rewritten relative to the final playlist URL');
 
   calls.length = 0;
   mode = 'file';
@@ -299,6 +314,30 @@ segment.ts`, {
   assert.deepEqual(calls.map(call => call.url), [mediaInitial, mediaFinal]);
   assert.ok(calls.every(call => call.redirect === 'manual'));
   assert.ok(calls.every(call => call.range === 'bytes=0-3'));
+});
+
+test('Proxy failures never log or return signed playback URLs', async () => {
+  const { default: worker } = await import('../worker-addon.js?proxy-log-redaction-test');
+  const originalFetch = globalThis.fetch;
+  const originalError = console.error;
+  const logs = [];
+  const secret = 'token=private-signed-value';
+  const target = `https://stardima-s7.stardima.com.im/media/episode.mp4?${secret}`;
+  globalThis.fetch = async () => { throw new Error('upstream failed for ' + target); };
+  console.error = (...args) => logs.push(args);
+  try {
+    const encoded = Buffer.from(target).toString('base64url');
+    const response = await worker.fetch(new Request('https://addon.example/proxy?u=' + encoded), {}, {});
+    const body = await response.text();
+    assert.equal(response.status, 502);
+    assert.ok(!body.includes(secret) && !body.includes(target), 'The client error must not expose signed URLs');
+    const logText = JSON.stringify(logs);
+    assert.ok(!logText.includes(secret) && !logText.includes(target), 'Logs must not contain signed URLs or their encoded query');
+    assert.match(logText, /stardima-s7\.stardima\.com\.im/, 'Safe host-only context is retained for diagnosis');
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.error = originalError;
+  }
 });
 
 test('Empty transient metadata is retried instead of being cached on the detail route', async () => {

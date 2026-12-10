@@ -8,7 +8,9 @@ const {
 } = require('./lib/stardima');
 const { getServers, getMovieServers, orderServers, serverHealth, serverResolved } = require('./lib/resolver');
 const { resolveHost, unwrapEmbed, UA } = require('./lib/hosts');
-const { isPermittedHost, isAllowedProxyUrl, fetchAllowed } = require('./lib/safe-fetch');
+const {
+  isPermittedHost, isAllowedProxyUrl, fetchAllowed, readResponseText, readResponseJson,
+} = require('./lib/safe-fetch');
 const { withTimeout, mapLimit, LruCache } = require('./lib/async-tools');
 
 const NAME = 'كرتون زمان';
@@ -23,10 +25,14 @@ const DEAD_FROM_EDGE = /lulustream|savefiles|hgcloud|streamhg/i;
 const VERSION = '3.11.0';
 const ID = 'community.stardima';
 const CHUNK_SIZE = 450; // items per chunked catalog
+const CATALOG_PAGE_SIZE = 100;
 // 'single'  = two long catalogs (all series, all movies) — one list, nothing to navigate
 // 'chunked' = 450-item shelves (stardima-s1..s6, stardima-m1..m4)
 // A specific install can pin a mode: {url}/manifest.json?mode=chunked
 const CATALOG_MODE_DEFAULT = 'single';
+// Keep external search within Nuvio's documented 3-second target; the embedded
+// index remains available when the upstream stalls or blocks the Worker.
+const SEARCH_UPSTREAM_BUDGET_MS = 1200;
 function catalogMode(url) {
   const v = (url && url.searchParams && url.searchParams.get('mode')) || '';
   if (v === 'chunked' || v === 'single') return v;
@@ -112,11 +118,29 @@ const CORS_HEADERS = {
 };
 
 // ---- helpers --------------------------------------------------------------
-function json(obj, status = 200) {
+function json(obj, status = 200, cacheControl = 'public, max-age=300') {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=300', ...CORS_HEADERS },
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': cacheControl, ...CORS_HEADERS },
   });
+}
+function safeTargetHost(value) {
+  try { return new URL(String(value || '')).hostname.toLowerCase() || 'unknown'; }
+  catch (e) { return 'invalid-target'; }
+}
+function safeErrorName(error) {
+  const name = error && typeof error.name === 'string' ? error.name : 'Error';
+  return /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(name) ? name : 'Error';
+}
+function safeRouteLabel(value) {
+  try {
+    const first = new URL(String(value || '')).pathname.split('/').filter(Boolean)[0] || 'root';
+    return /^[A-Za-z0-9_-]{1,32}$/.test(first) ? '/' + first : '/other';
+  } catch (e) { return '/invalid'; }
+}
+function catalogOffset(extras) {
+  const parsed = Number.parseInt(extras && extras.skip, 10);
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
 }
 function notFound() { return json({ metas: [], meta: null, streams: [] }, 404); }
 function slugFromUrl(url) {
@@ -689,7 +713,7 @@ async function jcUrlForEpisode(epId) {
   try { r = await fetchT('https://jcartoon.top/api/episode/' + epId + '/download-manifest', { headers: jcHdr() }, 12000); }
   catch (e) { return null; }
   if (!r.ok) return null;
-  let j; try { j = await r.json(); } catch (e) { return null; }
+  let j; try { j = await readResponseJson(r, { maxBytes: 512 * 1024, timeoutMs: 12000 }); } catch (e) { return null; }
   const cands = ((j && j.qualities) || [])
     .map((q) => ({
       h: Number((/(\d+)\s*x\s*(\d+)/i.exec(q.resolution || '') || [])[2] || 0),
@@ -712,7 +736,7 @@ async function jcUrlForMovie(id) {
   try { r = await fetchT('https://jcartoon.top/api/movie/' + id + '/stream', { headers: jcHdr() }, 12000); }
   catch (e) { return null; }
   if (!r.ok) return null;
-  let j; try { j = await r.json(); } catch (e) { return null; }
+  let j; try { j = await readResponseJson(r, { maxBytes: 512 * 1024, timeoutMs: 12000 }); } catch (e) { return null; }
   return (j && j.playUrl) || null;
 }
 function jcStreams(fresh, origin, label, group) {
@@ -1008,13 +1032,20 @@ async function buildManifest(url) {
   const mList = (((INDEX.movies || {}).items) || []).filter(it => !isAlias(it[0]));
   const sN = sList.length + jcStandalone('series').length + dimaUnifiedCards(url.origin).length;
   const mN = mList.length + jcStandalone('movies').length;
+  const catalogs = [...series, { id: 'dimatoon', type: 'series', name: '📺 ديما تون — مصدر بديل', extra: searchExtra }, ...movies]
+    .map((catalog) => ({
+      ...catalog,
+      // Nuvio advances skip by the previous response length. Keep this in sync
+      // with the endpoint's page size; Stremio safely ignores this extension.
+      pageSize: mode === 'chunked' && /^stardima-[sm]\d+$/.test(catalog.id) ? CHUNK_SIZE : CATALOG_PAGE_SIZE,
+    }));
   return {
     id: ID, version: VERSION, name: NAME,
     description: 'فهرس محفوظ (الأعداد من آخر تحديث) — ' + sN + ' مسلسل و' + mN + ' فيلم، مرتبة أبجديًا مع الحلقات وبث مباشر',
     logo: `${url.origin}/logo.svg`,
     background: `${url.origin}/background.svg`,
     resources: ['catalog', 'meta', 'stream'], types: ['series', 'movie'],
-    idPrefixes: ['dimanative-', 'dimatoon-', 'tt', 'tmdb:', 'stardima:', 'jcseries-', 'jcartoon-', 'jcartoon:'], catalogs: [...series, { id: 'dimatoon', type: 'series', name: '📺 ديما تون — مصدر بديل', extra: searchExtra }, ...movies],
+    idPrefixes: ['dimanative-', 'dimatoon-', 'tt', 'tmdb:', 'stardima:', 'jcseries-', 'jcartoon-', 'jcartoon:'], catalogs,
     behaviorHints: { configurableFor: false, configurationRequired: false },
   };
 }
@@ -1029,21 +1060,45 @@ const GH_REPO = 'Albrall/stardima-addon';
 async function alertIssue(title, body, env) {
   const token = (env && env.ALERT_GH_TOKEN) || (_env && _env.ALERT_GH_TOKEN);
   if (!token) return { ok: false, error: 'no ALERT_GH_TOKEN secret' };
-  const H = { Authorization: 'token ' + token, Accept: 'application/vnd.github+json', 'User-Agent': 'stardima-addon' };
+  const H = {
+    Authorization: 'Bearer ' + token,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2026-03-10',
+    'Content-Type': 'application/json',
+    'User-Agent': 'stardima-addon',
+  };
+  const issuesUrl = `https://api.github.com/repos/${GH_REPO}/issues`;
+  const requestOptions = () => ({ redirect: 'manual', signal: AbortSignal.timeout(10000) });
   try {
-    const q = await fetch(`https://api.github.com/repos/${GH_REPO}/issues?state=open&labels=alert&per_page=1`, { headers: H });
-    const open = await q.json();
-    if (Array.isArray(open) && open.length) {
-      const r = await fetch(open[0].comments_url, { method: 'POST', headers: H, body: JSON.stringify({ body }) });
-      return { ok: r.ok, status: r.status, updated: open[0].number };
+    const q = await fetch(`${issuesUrl}?state=open&labels=alert&per_page=1`, { ...requestOptions(), headers: H });
+    if (!q.ok) {
+      await q.body?.cancel().catch(() => {});
+      return { ok: false, status: q.status, error: 'github_api_error' };
     }
-    const r = await fetch(`https://api.github.com/repos/${GH_REPO}/issues`, {
-      method: 'POST', headers: H,
+    const open = await readResponseJson(q, { maxBytes: 256 * 1024, timeoutMs: 10000 });
+    if (!Array.isArray(open)) return { ok: false, error: 'invalid_github_response' };
+    if (open.length) {
+      const issueNumber = Number(open[0] && open[0].number);
+      if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) return { ok: false, error: 'invalid_issue_number' };
+      // Build the endpoint from the fixed API origin/repository and validated issue
+      // number; never trust a response-provided comments_url for a token-bearing POST.
+      const r = await fetch(`${issuesUrl}/${issueNumber}/comments`, {
+        ...requestOptions(), method: 'POST', headers: H, body: JSON.stringify({ body }),
+      });
+      await r.body?.cancel().catch(() => {});
+      return { ok: r.ok, status: r.status, updated: issueNumber };
+    }
+    const r = await fetch(issuesUrl, {
+      ...requestOptions(), method: 'POST', headers: H,
       body: JSON.stringify({ title, body, labels: ['alert'] }),
     });
-    const j = await r.json();
-    return { ok: r.ok, status: r.status, issue: j.number, url: j.html_url };
-  } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+    if (!r.ok) {
+      await r.body?.cancel().catch(() => {});
+      return { ok: false, status: r.status, error: 'github_api_error' };
+    }
+    const j = await readResponseJson(r, { maxBytes: 64 * 1024, timeoutMs: 10000 });
+    return { ok: true, status: r.status, issue: j.number, url: j.html_url };
+  } catch (e) { return { ok: false, error: safeErrorName(e) }; }
 }
 async function alertPush(title, message, ok, env) {
   const viaIssue = await alertIssue(title, message, env);
@@ -1074,7 +1129,7 @@ async function selfCheck() {
       let v;
       try {
         const r = await fetchT('https://jcartoon.top/api/series?limit=1', { headers: { 'User-Agent': UA, Accept: 'application/json', Referer: 'https://jcartoon.top/' } }, 8000);
-        const j = r.ok ? await r.json() : null;
+        const j = r.ok ? await readResponseJson(r, { maxBytes: 512 * 1024, timeoutMs: 8000 }) : null;
         v = { ok: !!(j && j.series), items: ((j && j.series) || []).length };
       } catch (e) { v = { ok: false, error: String((e && e.message) || e).slice(0, 80) }; }
       c = { t: Date.now(), v }; _cache.set(hk, c);
@@ -1112,10 +1167,10 @@ async function selfCheck() {
       const first = await fetchAllowed(r.url, { headers: hdr }, 15000);
       if (first.forbidden || first.tooManyRedirects || !first.response.ok) continue;
       if (r.type !== 'hls') { play = { ok: true, host: srv.name, type: r.type }; break; }
-      const vurl = new URL(nonTag(await first.response.text()), first.url).href;
+      const vurl = new URL(nonTag(await readResponseText(first.response, { maxBytes: 1024 * 1024, deadline: first.deadline })), first.url).href;
       const variant = await fetchAllowed(vurl, { headers: hdr }, 15000);
       if (variant.forbidden || variant.tooManyRedirects || !variant.response.ok) continue;
-      const surl = new URL(nonTag(await variant.response.text()), variant.url).href;
+      const surl = new URL(nonTag(await readResponseText(variant.response, { maxBytes: 1024 * 1024, deadline: variant.deadline })), variant.url).href;
       const segment = await fetchAllowed(surl, { headers: { ...hdr, Range: 'bytes=0-1000' } }, 20000);
       const segmentStatus = segment.response ? segment.response.status : segment.forbidden ? 403 : 508;
       play = { ok: !!(segment.response && segment.response.ok), host: srv.name, type: r.type, segment: segmentStatus };
@@ -1288,11 +1343,11 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
   if (path === '/alert-test') {
     if (!diagnosticsAuthorized(req)) return textResponse('not found', 404);
     const res = await alertIssue('اختبار: تنبيه أدئون ' + NAME, 'هذه رسالة اختبار — وصلتك لأن التنبيهات تعمل. ستصلك رسالة مشابهة تلقائيًا إذا وقع عطل في الأدئون.', _env);
-    return json({ sent: !!res.ok, via: 'github-issue', result: res });
+    return json({ sent: !!res.ok, via: 'github-issue', result: res }, 200, 'no-store');
   }
   if (path === '/health' && url.searchParams.get('deep')) {
     if (!diagnosticsAuthorized(req)) return textResponse('not found', 404);
-    return json(await selfCheck());
+    return json(await selfCheck(), 200, 'no-store');
   }
   if (path === '/health') {
     const hk = 'health:site';
@@ -1314,7 +1369,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         search: keys.filter(k => k.startsWith('search:')).length,
       },
       now: new Date().toISOString(),
-    });
+    }, 200, 'no-store');
   }
 
   // /catalog/{type}/{id}[/extras].json — Stremio puts extras in the path segment
@@ -1342,21 +1397,32 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     if (id === 'dimatoon') {
       if (type !== 'series') return notFound();
       const q = normTitle(extras.search || '');
-      const skip = Math.max(0, Number.parseInt(extras.skip, 10) || 0);
+      const skip = catalogOffset(extras);
       const cards = [...dimaEntries().filter(s => !q || normTitle(s.n).includes(q) || normTitle(dimaName(s)).includes(q)).map(s => dimaCard(s, url.origin)),
         ...dimaNativeEntries().filter(w => !w.legacy && (!q || normTitle(w.name).includes(q))).map(w => dimaNativeCard(w, url.origin))]
         .sort((a, b) => byTitleAr(a.name, b.name));
-      return json({ metas: cards.slice(skip, skip + 100) });
+      return json({ metas: cards.slice(skip, skip + CATALOG_PAGE_SIZE) });
     }
 
     if (extras.search) {
       const q = extras.search.trim();
       const sc = 'search:' + q;
       let hitS = _cache.get(sc);
-      if (!hitS || Date.now() - hitS.t > 10 * 60 * 1000) {
+      if (!hitS || Date.now() - hitS.t > (hitS.ttl || 10 * 60 * 1000)) {
         let site = [];
-        try { site = await searchCatalog(q); } catch (e) { site = []; } // site down? the embedded index still answers
-        hitS = { t: Date.now(), v: mergeSearch(site, q) };
+        let liveSearchOk = false;
+        const controller = new AbortController();
+        try {
+          const live = await withTimeout(
+            searchCatalog(q, controller.signal), SEARCH_UPSTREAM_BUDGET_MS, null,
+          );
+          if (live === null) controller.abort();
+          else { site = live; liveSearchOk = true; }
+        } catch (e) { controller.abort(); } // the embedded index still answers
+        hitS = {
+          t: Date.now(), ttl: liveSearchOk ? 10 * 60 * 1000 : 30 * 1000,
+          v: mergeSearch(site, q),
+        };
         _cache.set(sc, hitS); // shared across catalog types and users
       }
       // one row per work: their 1080p copy wins only when we have no series for it
@@ -1416,7 +1482,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         });
       }
       if (type === 'series') addDimaCards(metas, url.origin, q);
-      return json({ metas });
+      const searchSkip = catalogOffset(extras);
+      return json({ metas: metas.slice(searchSkip, searchSkip + CATALOG_PAGE_SIZE) });
     }
 
     const key = type === 'series' ? 'series' : 'movies'; // the type segment is authoritative
@@ -1435,7 +1502,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       const metas = dailyRecommendationItems(dailyKey, 20).map(toMeta);
       const q = (extras.search || '').trim();
       const out = q ? metas.filter((x) => normTitle(x.name).indexOf(normTitle(q)) >= 0) : metas;
-      return json({ metas: out });
+      const skip = catalogOffset(extras);
+      return json({ metas: out.slice(skip, skip + CATALOG_PAGE_SIZE) });
     }
 
     // Spacetoon & Venus Center shelf (كواكب سبيستون ومسلسلات مركز الزهرة)
@@ -1459,8 +1527,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       rows.sort((a, b) => byTitleAr(a.name, b.name));
       const q = (extras.search || '').trim();
       const out = q ? rows.filter((x) => normTitle(x.name).indexOf(normTitle(q)) >= 0) : rows;
-      const sk = parseInt(extras.skip, 10) || 0;
-      return json({ metas: out.slice(sk, sk + 100) });
+      const sk = catalogOffset(extras);
+      return json({ metas: out.slice(sk, sk + CATALOG_PAGE_SIZE) });
     }
 
     // Cartoon Network shelf (مسلسلات وأفلام كرتون نتورك بالعربية)
@@ -1485,8 +1553,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       rows.sort((a, b) => byTitleAr(a.name, b.name));
       const q = (extras.search || '').trim();
       const out = q ? rows.filter((x) => normTitle(x.name).indexOf(normTitle(q)) >= 0) : rows;
-      const sk = parseInt(extras.skip, 10) || 0;
-      return json({ metas: out.slice(sk, sk + 100) });
+      const sk = catalogOffset(extras);
+      return json({ metas: out.slice(sk, sk + CATALOG_PAGE_SIZE) });
     }
 
     // Classic golden era (كرتون الطيبين والزمن الجميل - قبل 2005)
@@ -1516,8 +1584,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       rows.sort((a, b) => (b.year - a.year) || byTitleAr(a.card.name, b.card.name));
       const q = (extras.search || '').trim();
       const out = q ? rows.filter((x) => normTitle(x.card.name).indexOf(normTitle(q)) >= 0) : rows;
-      const sk = parseInt(extras.skip, 10) || 0;
-      return json({ metas: out.map((x) => x.card).slice(sk, sk + 100) });
+      const sk = catalogOffset(extras);
+      return json({ metas: out.map((x) => x.card).slice(sk, sk + CATALOG_PAGE_SIZE) });
     }
 
     // top-rated shelf: needs a real vote count, otherwise a 10.0 from three people wins
@@ -1541,8 +1609,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       rows.sort((a, b) => b.vote - a.vote || b.votes - a.votes || byTitleAr(a.card.name, b.card.name));
       const q = (extras.search || '').trim();
       const out = q ? rows.filter((x) => normTitle(x.card.name).indexOf(normTitle(q)) >= 0) : rows;
-      const sk = parseInt(extras.skip, 10) || 0;
-      return json({ metas: out.map((x) => x.card).slice(sk, sk + 100) });
+      const sk = catalogOffset(extras);
+      return json({ metas: out.map((x) => x.card).slice(sk, sk + CATALOG_PAGE_SIZE) });
     }
 
     // measured-quality shelf: everything we probed at 720p or better, best first
@@ -1557,8 +1625,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       rows.sort((a, b) => b.h - a.h || byTitleAr(a.card.name, b.card.name));
       const q = (extras.search || '').trim();
       const out = q ? rows.filter((x) => normTitle(x.card.name).indexOf(normTitle(q)) >= 0) : rows;
-      const sk = parseInt(extras.skip, 10) || 0;
-      return json({ metas: out.map((x) => x.card).slice(sk, sk + 100) });
+      const sk = catalogOffset(extras);
+      return json({ metas: out.map((x) => x.card).slice(sk, sk + CATALOG_PAGE_SIZE) });
     }
 
     if (id === 'stardima-new' || id === 'stardima-new-movies') {
@@ -1573,7 +1641,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       if (fresh.length === 0) {
         // Fallback to recent embedded entries if live fetch is unavailable
         const all = (((INDEX[key] || {}).items) || []);
-        for (const it of all.slice(0, 100)) {
+        for (const it of all.slice(0, CATALOG_PAGE_SIZE)) {
           const ps = primarySlug(it[0]);
           if (seenNew.has(ps)) continue;
           seenNew.add(ps); fresh.push(it);
@@ -1581,8 +1649,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       }
       const q = (extras.search || '').trim();
       const out = q ? fresh.filter((x) => normTitle(x[1]).indexOf(normTitle(q)) >= 0) : fresh;
-      const sk = parseInt(extras.skip, 10) || 0;
-      return json({ metas: out.map(toMeta).slice(sk, sk + 100) });
+      const sk = catalogOffset(extras);
+      return json({ metas: out.map(toMeta).slice(sk, sk + CATALOG_PAGE_SIZE) });
     }
     let sorted = await sortedItems(key);
     sorted = sorted.filter((it) => !isAlias(it[0])); // duplicate uploads live under the primary entry
@@ -1617,29 +1685,31 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     if (isChunkId || catalogMode(url) === 'chunked') {
       const chunks = Math.max(1, Math.ceil(total / CHUNK_SIZE));
       const c = Math.min(Math.max(1, chunkOf(id)), chunks);
-      let start = (c - 1) * CHUNK_SIZE;
-      if (!extras.skip && extras.index != null) {
-        const idx = parseInt(extras.index, 10);
-        if (Number.isFinite(idx) && idx >= 0) start = Math.floor(idx / CHUNK_SIZE) * CHUNK_SIZE;
+      const chunkStart = (c - 1) * CHUNK_SIZE;
+      let start = chunkStart;
+      let end = Math.min(chunkStart + CHUNK_SIZE, total);
+      if (extras.skip != null) {
+        const sk = Math.max(0, Number.parseInt(extras.skip, 10) || 0);
+        start = chunkStart + sk;
+      } else if (extras.index != null) {
+        const idx = Number.parseInt(extras.index, 10);
+        if (Number.isFinite(idx) && idx >= 0) {
+          start = Math.floor(idx / CHUNK_SIZE) * CHUNK_SIZE;
+          end = Math.min(start + CHUNK_SIZE, total);
+        }
       }
-      const end = c === chunks ? total : Math.min(start + CHUNK_SIZE, total);
-      return json({ metas: dedupedMetas.slice(start, end) });
+      return json({ metas: dedupedMetas.slice(start, Math.min(end, start + CHUNK_SIZE)) });
     }
 
     // Single mode: standard Stremio pagination (100 items per batch)
-    const PAGE_SIZE = 100;
     if (extras.skip != null) {
-      const sk = Math.max(0, parseInt(extras.skip, 10) || 0);
-      return json({ metas: dedupedMetas.slice(sk, sk + PAGE_SIZE) });
+      const sk = catalogOffset(extras);
+      return json({ metas: dedupedMetas.slice(sk, sk + CATALOG_PAGE_SIZE) });
     }
 
-    // Initial page load without skip:
-    // If client is Nuvio without skip, send full list; for Stremio, serve first page of 100
-    const ua = (req.headers.get('user-agent') || '').toLowerCase();
-    if (ua.includes('nuvio')) {
-      return json({ metas: dedupedMetas });
-    }
-    return json({ metas: dedupedMetas.slice(0, PAGE_SIZE) });
+    // Initial page load is the same for every client. Nuvio advances using the
+    // declared pageSize and skip extra; do not infer protocol behavior from UA.
+    return json({ metas: dedupedMetas.slice(0, CATALOG_PAGE_SIZE) });
   }
 
   // /meta/{type}/{id}.json  (id = tt<imdb> when we know it, otherwise stardima:{slug})
@@ -2091,7 +2161,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           const up = fetched.response;
           lastStatus = up.status;
           if (!up.ok) continue; // try a fresh CDN edge
-          const txt = await up.text();
+          const txt = await readResponseText(up, { maxBytes: 1024 * 1024, deadline: fetched.deadline });
           const rw = rewriteM3u8(txt, fetched.url, r.referer, origin);
           return playlistResponse(url.searchParams.get('q') === 'best' ? (forceBestVariant(rw) || rw) : rw);
         }
@@ -2118,7 +2188,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         if (!up.ok) continue;
         return passthrough(up, req);
       } catch (e) {
-        console.error('[proxy/embed] resolve error:', embedUrl, (e && e.message) || e);
+        console.error('[proxy/embed] resolve error', { host: safeTargetHost(embedUrl), error: safeErrorName(e) });
         lastStatus = 502;
       }
     }
@@ -2141,7 +2211,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       const range = req.headers.get('range'); if (range) hdrs.Range = range;
       // Segments are fetched hundreds of times per episode and the video CDNs drop the
       // odd request, which the player shows as a stall. Retry those, never a real 404.
-      let up = null, finalTarget = target, lastErr = null;
+      let up = null, finalTarget = target, finalDeadline = null, lastErr = null;
       for (let i = 0; i < 3; i++) {
         if (i) await sleep(250 * i);
         try {
@@ -2150,9 +2220,10 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
           up = fetched.response;
           finalTarget = fetched.url;
+          finalDeadline = fetched.deadline;
         } catch (e) {
           lastErr = e;
-          console.error('[proxy] upstream attempt failed:', target, (e && e.message) || e);
+          console.error('[proxy] upstream attempt failed', { host: safeTargetHost(target), error: safeErrorName(e) });
           up = null;
           continue;
         }
@@ -2160,20 +2231,20 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         if (up.status < 500 && up.status !== 429) break;
       }
       if (!up) {
-        console.error('[proxy] all attempts failed:', target, (lastErr && lastErr.message) || 'no response');
-        return textResponse('proxy error: ' + ((lastErr && lastErr.message) || 'no response'), 502);
+        console.error('[proxy] all attempts failed', { host: safeTargetHost(target), error: safeErrorName(lastErr) });
+        return textResponse('proxy error: upstream request failed', 502);
       }
       if (!up.ok) return textResponse('upstream ' + up.status, up.status);
       const ctype = up.headers.get('content-type') || '';
       if (/\.m3u8(\?|$)/i.test(finalTarget) || /mpegurl/i.test(ctype)) {
-        const txt2 = await up.text();
+        const txt2 = await readResponseText(up, { maxBytes: 1024 * 1024, deadline: finalDeadline });
         const rw2 = rewriteM3u8(txt2, finalTarget, referer, url.origin);
         return playlistResponse(url.searchParams.get('q') === 'best' ? (forceBestVariant(rw2) || rw2) : rw2);
       }
       return passthrough(up, req);
     } catch (e) {
-      console.error('[proxy] unhandled error:', target, (e && e.message) || e);
-      return textResponse('proxy error: ' + e.message, 502);
+      console.error('[proxy] unhandled error', { host: safeTargetHost(target), error: safeErrorName(e) });
+      return textResponse('proxy error: upstream request failed', 502);
     }
   }
 
@@ -2183,10 +2254,10 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       if (!/^https?:\/\//.test(target)) return new Response('bad', { status: 400, headers: CORS_HEADERS });
       if (!isPermittedHost(target) || !isPermittedHost(unwrapEmbed(target))) return new Response('forbidden target domain', { status: 403, headers: CORS_HEADERS });
       const out = await resolveHost(target);
-      return json({ url: target, ...out });
+      return json({ url: target, ...out }, 200, 'no-store');
     } catch (e) {
-      console.error('[resolve] error:', (e && e.message) || e);
-      return json({ error: e.message }, 500);
+      console.error('[resolve] error', { error: safeErrorName(e) });
+      return json({ error: 'upstream resolution failed' }, 500, 'no-store');
     }
   }
 
@@ -2206,8 +2277,8 @@ module.exports = {
     try {
       return await handleRequest(new URL(req.url), req, ctx);
     } catch (e) {
-      console.error('[worker-fetch] uncaught exception:', req.url, (e && e.stack) || (e && e.message) || e);
-      return json({ error: e.message }, 500);
+      console.error('[worker-fetch] uncaught exception', { route: safeRouteLabel(req.url), error: safeErrorName(e) });
+      return json({ error: 'request failed' }, 500, 'no-store');
     }
   },
 };

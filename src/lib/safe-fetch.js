@@ -42,6 +42,76 @@ function removeHeader(headers, name) {
   }
 }
 
+const DEFAULT_BODY_MAX_BYTES = 2 * 1024 * 1024;
+
+// Read bounded textual responses without buffering an untrusted body forever.
+// `deadline` can be the end-to-end deadline returned by fetchAllowed(); callers
+// using plain fetch can instead pass a body-only timeoutMs.
+async function readResponseText(response, options = {}) {
+  const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes >= 0
+    ? options.maxBytes : DEFAULT_BODY_MAX_BYTES;
+  const timeoutMs = Number(options.timeoutMs);
+  const deadline = Number.isFinite(options.deadline)
+    ? options.deadline
+    : Date.now() + Math.max(1, Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10000);
+  if (deadline <= Date.now()) {
+    await response?.body?.cancel().catch(() => {});
+    throw new Error('upstream response body deadline exceeded');
+  }
+  if (!response || !response.body) return '';
+
+  const declaredLength = Number(response.headers && response.headers.get('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength >= 0 && declaredLength > maxBytes) {
+    await response.body.cancel().catch(() => {});
+    throw new Error('upstream response body too large');
+  }
+
+  const reader = response.body.getReader();
+  let timer;
+  const timeoutPromise = new Promise((resolve, reject) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      reader.cancel().catch(() => {});
+      reject(new Error('upstream response body deadline exceeded'));
+      return;
+    }
+    timer = setTimeout(() => {
+      reader.cancel().catch(() => {});
+      reject(new Error('upstream response body deadline exceeded'));
+    }, remaining);
+  });
+  const readPromise = (async () => {
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('upstream response body too large');
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return new TextDecoder('utf-8').decode(bytes);
+  })();
+
+  try { return await Promise.race([readPromise, timeoutPromise]); }
+  finally {
+    clearTimeout(timer);
+    try { reader.releaseLock(); } catch (e) { /* cancellation may still be settling */ }
+  }
+}
+
+async function readResponseJson(response, options = {}) {
+  const text = await readResponseText(response, options);
+  try { return JSON.parse(text); }
+  catch (e) { throw new Error('invalid upstream JSON'); }
+}
+
 async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, extraAllowedDomains = []) {
   let current;
   try {
@@ -119,7 +189,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
         current = next;
         continue;
       }
-      return { response, url: finalUrl };
+      return { response, url: finalUrl, deadline };
     }
     return { tooManyRedirects: true, url: current };
   } finally {
@@ -128,4 +198,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
   }
 }
 
-module.exports = { ALLOWED_TARGET_DOMAINS, isPermittedHost, isAllowedProxyUrl, fetchAllowed };
+module.exports = {
+  ALLOWED_TARGET_DOMAINS, isPermittedHost, isAllowedProxyUrl, fetchAllowed,
+  readResponseText, readResponseJson, DEFAULT_BODY_MAX_BYTES,
+};

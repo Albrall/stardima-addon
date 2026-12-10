@@ -21,7 +21,7 @@ const { UA, resolveHost } = __req("lib/hosts.js");
 const PORT = process.env.PORT || 7000;
 const ADDON_ID = 'community.stardima.ar';
 let VERSION = '3.10.0';
-try { VERSION = {"version":"3.13.0"}.version; } catch (e) { /* fallback */ }
+try { VERSION = {"version":"3.14.0"}.version; } catch (e) { /* fallback */ }
 
 // ---------- tiny in-memory cache ----------
 const cache = new Map();
@@ -427,6 +427,7 @@ server.listen(PORT, '0.0.0.0', () => {
   },
   "lib/stardima.js": function (module, exports, __req) {
 const { mapLimit } = __req("lib/async-tools.js");
+const { readResponseText, readResponseJson } = __req("lib/safe-fetch.js");
 // Stardima site client: catalog scraping, show meta, seasons, episodes,
 // and episode stream-link lookup. All endpoints reverse-engineered from the
 // site's own frontend (Laravel + Inertia).
@@ -501,12 +502,12 @@ async function smartFetch(path, headers, signal) {
 async function getJson(path, referer, signal) {
   const res = await smartFetch(path, ajaxHeaders(referer), signal);
   if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + path);
-  return res.json();
+  return readResponseJson(res, { maxBytes: 2 * 1024 * 1024, timeoutMs: 7000 });
 }
 async function getHtml(path, referer, signal) {
   const res = await smartFetch(path, htmlHeaders(referer), signal);
   if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + path);
-  return res.text();
+  return readResponseText(res, { maxBytes: 2 * 1024 * 1024, timeoutMs: 7000 });
 }
 
 function decodeEntities(s) {
@@ -711,16 +712,16 @@ async function getCatalog({ search, type, skip, limit } = {}) {
 }
 
 // Search via the site's JSON search endpoint.
-async function searchCatalog(query) {
+async function searchCatalog(query, signal) {
   const q = encodeURIComponent(query);
   // The search endpoint is paginated (per_page ~12); query the newest pages for recent
   // additions without firing up to 10 sequential HTTP requests that stall TV clients.
-  const first = await getJson('/search?query=' + q);
+  const first = await getJson('/search?query=' + q, undefined, signal);
   const lastPage = Math.min(((first && first.pagination && first.pagination.last_page) || 1), 2);
   let vids = ((first && first.videos) || []).slice();
   for (let p = 2; p <= lastPage; p++) {
     try {
-      const j = await getJson('/search?query=' + q + '&page=' + p);
+      const j = await getJson('/search?query=' + q + '&page=' + p, undefined, signal);
       const more = (j && j.videos) || [];
       if (!more.length) break;
       vids = vids.concat(more);
@@ -890,7 +891,7 @@ module.exports = { BASE, compactPoster, decodePoster, byTitleAr, arKey, normTitl
 const stardima = __req("lib/stardima.js");
 const { probeMedia } = __req("lib/media-probe.js");
 const { withTimeout, mapLimit } = __req("lib/async-tools.js");
-const { fetchAllowed, isAllowedProxyUrl } = __req("lib/safe-fetch.js");
+const { fetchAllowed, isAllowedProxyUrl, readResponseText, readResponseJson } = __req("lib/safe-fetch.js");
 const { resolveHost, unwrapEmbed, UA } = __req("lib/hosts.js");
 
 function decodeEntities(s) {
@@ -922,7 +923,7 @@ async function getHyperwatchingServers(watchUrl) {
       headers: { 'User-Agent': UA, 'Referer': stardima.BASE + '/', 'Accept-Language': 'en-US,en;q=0.9' },
     }, 6000);
     if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return { servers: [], pending: 0 };
-    html = await fetched.response.text();
+    html = await readResponseText(fetched.response, { maxBytes: 2 * 1024 * 1024, deadline: fetched.deadline });
     baseUrl = fetched.url;
   } catch (e) { return { servers: [], pending: 0 }; }
   const props = extractInertiaProps(html);
@@ -943,7 +944,7 @@ async function getHyperwatchingServers(watchUrl) {
         headers: { 'User-Agent': UA, 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'Referer': baseUrl },
       }, 4000);
       if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
-      const data = await fetched.response.json();
+      const data = await readResponseJson(fetched.response, { maxBytes: 256 * 1024, deadline: fetched.deadline });
       const embedUrl = data && data.watch_url ? decodeEntities(data.watch_url) : '';
       return isAllowedProxyUrl(embedUrl)
         ? { name: s.name || ('server ' + s.server_id), embedUrl, is_vip: !!s.is_vip }
@@ -1119,7 +1120,7 @@ module.exports = { resolveEpisode, getServers, getMovieServers, orderServers, ho
 // search the unpacked + raw HTML for an HLS (.m3u8) or progressive (.mp4) URL.
 
 const { unpackAll } = __req("lib/unpacker.js");
-const { fetchAllowed } = __req("lib/safe-fetch.js");
+const { fetchAllowed, readResponseText } = __req("lib/safe-fetch.js");
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
@@ -1193,7 +1194,10 @@ async function submitForm(pageUrl, html, ms = 15000) {
       body,
     }, ms);
     if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
-    return { html: await fetched.response.text(), url: fetched.url };
+    return {
+      html: await readResponseText(fetched.response, { maxBytes: 2 * 1024 * 1024, deadline: fetched.deadline }),
+      url: fetched.url,
+    };
   } catch (e) { return null; }
 }
 
@@ -1247,7 +1251,7 @@ async function resolveHostInner(embedUrl, depth) {
       headers: { 'User-Agent': UA, 'Referer': 'https://v2.hyperwatching.com/', 'Accept-Language': 'en-US,en;q=0.9' },
     }, 12000);
     if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
-    html = await fetched.response.text();
+    html = await readResponseText(fetched.response, { maxBytes: 2 * 1024 * 1024, deadline: fetched.deadline });
     effective = fetched.url;
   } catch (e) { return null; }
 
@@ -1533,6 +1537,76 @@ function removeHeader(headers, name) {
   }
 }
 
+const DEFAULT_BODY_MAX_BYTES = 2 * 1024 * 1024;
+
+// Read bounded textual responses without buffering an untrusted body forever.
+// `deadline` can be the end-to-end deadline returned by fetchAllowed(); callers
+// using plain fetch can instead pass a body-only timeoutMs.
+async function readResponseText(response, options = {}) {
+  const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes >= 0
+    ? options.maxBytes : DEFAULT_BODY_MAX_BYTES;
+  const timeoutMs = Number(options.timeoutMs);
+  const deadline = Number.isFinite(options.deadline)
+    ? options.deadline
+    : Date.now() + Math.max(1, Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10000);
+  if (deadline <= Date.now()) {
+    await response?.body?.cancel().catch(() => {});
+    throw new Error('upstream response body deadline exceeded');
+  }
+  if (!response || !response.body) return '';
+
+  const declaredLength = Number(response.headers && response.headers.get('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength >= 0 && declaredLength > maxBytes) {
+    await response.body.cancel().catch(() => {});
+    throw new Error('upstream response body too large');
+  }
+
+  const reader = response.body.getReader();
+  let timer;
+  const timeoutPromise = new Promise((resolve, reject) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      reader.cancel().catch(() => {});
+      reject(new Error('upstream response body deadline exceeded'));
+      return;
+    }
+    timer = setTimeout(() => {
+      reader.cancel().catch(() => {});
+      reject(new Error('upstream response body deadline exceeded'));
+    }, remaining);
+  });
+  const readPromise = (async () => {
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('upstream response body too large');
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return new TextDecoder('utf-8').decode(bytes);
+  })();
+
+  try { return await Promise.race([readPromise, timeoutPromise]); }
+  finally {
+    clearTimeout(timer);
+    try { reader.releaseLock(); } catch (e) { /* cancellation may still be settling */ }
+  }
+}
+
+async function readResponseJson(response, options = {}) {
+  const text = await readResponseText(response, options);
+  try { return JSON.parse(text); }
+  catch (e) { throw new Error('invalid upstream JSON'); }
+}
+
 async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, extraAllowedDomains = []) {
   let current;
   try {
@@ -1610,7 +1684,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
         current = next;
         continue;
       }
-      return { response, url: finalUrl };
+      return { response, url: finalUrl, deadline };
     }
     return { tooManyRedirects: true, url: current };
   } finally {
@@ -1619,7 +1693,10 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
   }
 }
 
-module.exports = { ALLOWED_TARGET_DOMAINS, isPermittedHost, isAllowedProxyUrl, fetchAllowed };
+module.exports = {
+  ALLOWED_TARGET_DOMAINS, isPermittedHost, isAllowedProxyUrl, fetchAllowed,
+  readResponseText, readResponseJson, DEFAULT_BODY_MAX_BYTES,
+};
 
   }
   };

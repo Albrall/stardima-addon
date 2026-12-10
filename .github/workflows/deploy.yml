@@ -29,7 +29,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   inspect-zamantv:
@@ -37,13 +37,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - name: Deploy isolated temporary source probe
         if: inputs.inspect_site == 'zaman-cloudflare'
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           command: deploy --config tools/zamantv-probe.wrangler.toml
           apiToken: ${{ secrets.CF_API_TOKEN2 || secrets.CF_API_TOKEN }}
@@ -59,14 +59,14 @@ jobs:
           fs.writeFileSync('zamantv-cloudflare-report.json', JSON.stringify(report, null, 2));
           console.log('::notice title=Cloudflare source access::' + JSON.stringify(report));
           JS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && inputs.inspect_site == 'zaman-cloudflare'
         with:
           name: zamantv-cloudflare-report
           path: zamantv-cloudflare-report.json
       - name: Remove temporary diagnostic Worker
         if: always() && inputs.inspect_site == 'zaman-cloudflare'
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           command: delete --config tools/zamantv-probe.wrangler.toml --force
           apiToken: ${{ secrets.CF_API_TOKEN2 || secrets.CF_API_TOKEN }}
@@ -74,7 +74,7 @@ jobs:
       - name: Unsigned original-source server probe
         if: inputs.inspect_site == 'zaman-server'
         run: node tools/probe-zamantv-server.cjs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && inputs.inspect_site == 'zaman-server'
         with:
           name: zamantv-server-report
@@ -90,12 +90,14 @@ jobs:
   test-and-deploy:
     if: github.event_name != 'workflow_dispatch' || !inputs.inspect_zamantv
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
 
@@ -125,7 +127,7 @@ jobs:
 
       - name: Deploy to Cloudflare Worker
         if: env.CF_API_TOKEN != '' && env.CF_ACCOUNT_ID != ''
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           # Branch trials must not overwrite the production Worker.
           command: ${{ github.ref == 'refs/heads/main' && 'deploy' || 'deploy --name krtoonzaman-dima-test' }}
@@ -143,7 +145,7 @@ jobs:
 
       - name: Save live playback report
         if: always() && github.event_name == 'workflow_dispatch' && inputs.live_checks
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playback-smoke-report
           path: playback-smoke-report.json
@@ -156,7 +158,7 @@ jobs:
           echo "version=v$VERSION" >> $GITHUB_OUTPUT
 
       - name: Create GitHub Release with Changelog
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         if: github.ref == 'refs/heads/main' && env.GITHUB_TOKEN != ''
         with:
           tag_name: ${{ steps.pkg.outputs.version }}

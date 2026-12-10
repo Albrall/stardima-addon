@@ -1,6 +1,6 @@
 # 🌟 كرتون زمان | Krtoon Zaman — Stremio & Nuvio Addon
 
-[![Version](https://img.shields.io/badge/version-v3.13.0-blue.svg)](https://github.com/Albrall/stardima-addon/releases)
+[![Version](https://img.shields.io/badge/version-v3.14.0-blue.svg)](https://github.com/Albrall/stardima-addon/releases)
 [![Cloudflare Workers](https://img.shields.io/badge/deployed_on-Cloudflare_Workers-orange.svg)](https://workers.cloudflare.com)
 [![CI/CD](https://github.com/Albrall/stardima-addon/actions/workflows/deploy.yml/badge.svg)](https://github.com/Albrall/stardima-addon/actions/workflows/deploy.yml)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-green.svg)](https://nodejs.org)
@@ -22,13 +22,13 @@
 > 💡 **وضع التقسيم للأجهزة القديمة (Chunked Mode):**  
 > إذا كنت تستخدم جهاز تلفزيون قديم أو شاشة بمواصفات متواضعة تواجه صعوبة في تحميل القوائم الكاملة، يمكنك استخدام رابط وضع التقسيم:  
 > `https://krtoonzaman.albranmaze7.workers.dev/manifest.json?mode=chunked`
-> اختبار الخادم يؤكد أن صفحات المسلسلات المقسمة (حتى 450 بطاقة للصفحة) تغطي نفس الأعمال الموجودة في القائمة الكاملة. لم يُختبر تطبيق Nuvio نفسه على جهاز تلفزيون؛ لذلك لا يتغير الوضع الافتراضي قبل التحقق على جهازك.
+> يستخدم هذا الوضع كتالوجات مقسمة، ويعلن حجم الصفحة `pageSize=450` ويدعم `skip` داخل كل جزء. تغطية الصفحات مؤكدة باختبار API؛ لم يُختبر تطبيق Nuvio نفسه على جهاز تلفزيون.
 
 ---
 
 ## ✨ المميزات الرئيسية (Key Features)
 
-- ⚡ **بحث فائق السرعة (< 1 ثانية):** استجابة فورية للبحث باللغة العربية مع معالجة ذكية للحروف (مثل توحيد أ، إ، آ، ى، هـ، ة) وتصفية النتائج بدقة.
+- ⚡ **بحث عربي مستجيب:** معالجة ذكية للحروف (مثل توحيد أ، إ، آ، ى، هـ، ة) مع حدّ 1.2 ثانية لانتظار المصدر الحي والرجوع إلى الفهرس المحلي عند بطئه.
 - 📺 **تقديم وترجيع سلس على الشاشات والتلفزيون (Smooth Seeking):** دعم كامل لطلبات `Range` وإعادة التوجيه المباشر `HTTP 307` لملفات MP4 لتفادي بطء المشغل أو إعادة فك الروابط عند التقديم والترجيع.
 - 📚 **مكتبة كرتون ضخمة:** أكثر من **2250+ مسلسل** وأكثر من **1590+ فيلم** كرتون وأنيمي كلاسيكي وحديث.
 - 🎯 **تصنيفات وفلاتر منوعة:** تصفح حسب التصنيف (أكشن، مغامرات، كوميديا، خيال علمي، كلاسيكيات قبل عام 2000، وغيرها) بالإضافة إلى قوائم (الأحدث، العرض اليومي، HD، والأعلى مشاهدة).
