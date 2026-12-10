@@ -842,7 +842,7 @@ function dimaArtwork(s) {
 }
 function dimaCard(s, origin) {
   return { id: dimaKey(s), type: 'series', name: dimaName(s),
-    poster: dimaArtwork(s) || `${origin}/logo.svg`, posterShape: 'poster',
+    poster: dimaArtwork(s) || `${origin}/logo.png`, posterShape: 'poster',
     description: 'مصدر بديل: ديما تون — روابط مباشرة من فهرس محفوظ، توفر الفيديو غير مضمون.' + (dimaName(s).includes('مجموعة الجزء') ? ' تسمية المجموعة من مجلد المصدر؛ ترقيم الحلقات الداخلي محفوظ كما هو.' : '') };
 }
 function dimaIndependentStreams(s, season, episode) {
@@ -863,7 +863,7 @@ function dimaIndependentStreams(s, season, episode) {
 function dimaNativeEntries() { return ((INDEX.dimaLibrary || {}).works || []).filter(w => w.episodes.some(e => e[2])); }
 function dimaNativeKey(w) { return 'dimanative-' + w.id; }
 function dimaNativeCard(w, origin) {
-  return { id: dimaNativeKey(w), type: 'series', name: w.name, poster: w.poster || origin + '/logo.svg',
+  return { id: dimaNativeKey(w), type: 'series', name: w.name, poster: w.poster || origin + '/logo.png',
     description: 'ديما تون — مجموعة المصدر الأصلية؛ الحلقات ذات الرقم المتعارض أو الرابط المفقود مستبعدة. توفر الرابط لا يضمن تشغيل الفيديو.' };
 }
 function dimaNativeVideos(w) {
@@ -1042,7 +1042,7 @@ async function buildManifest(url) {
   return {
     id: ID, version: VERSION, name: NAME,
     description: 'فهرس محفوظ (الأعداد من آخر تحديث) — ' + sN + ' مسلسل و' + mN + ' فيلم، مرتبة أبجديًا مع الحلقات وبث مباشر',
-    logo: `${url.origin}/logo.svg`,
+    logo: `${url.origin}/logo.png`,
     background: `${url.origin}/background.svg`,
     resources: ['catalog', 'meta', 'stream'], types: ['series', 'movie'],
     idPrefixes: ['dimanative-', 'dimatoon-', 'tt', 'tmdb:', 'stardima:', 'jcseries-', 'jcartoon-', 'jcartoon:'], catalogs,
@@ -1206,6 +1206,10 @@ function maybeSelfCheck(ctx) {
   })().catch(() => {});
   try { ctx && ctx.waitUntil(p); } catch (e) { /* no ctx */ }
 }
+const LOGO_PNG_BASE64 = /*__LOGO_PNG__*/'';
+const LOGO_PNG_BYTES = LOGO_PNG_BASE64
+  ? Uint8Array.from(atob(LOGO_PNG_BASE64), (char) => char.charCodeAt(0))
+  : new Uint8Array();
 const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -1302,7 +1306,10 @@ async function handleRequest(url, req, ctx) {
       'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...CORS_HEADERS,
     } });
   }
-  if (path === '/logo.svg' || path === '/logo.png') {
+  if (path === '/logo.png') {
+    return new Response(LOGO_PNG_BYTES, { headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400', ...CORS_HEADERS } });
+  }
+  if (path === '/logo.svg') {
     return new Response(LOGO_SVG, { headers: { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400', ...CORS_HEADERS } });
   }
   if (path === '/background.svg' || path === '/background.png') {
@@ -1321,7 +1328,7 @@ button,.btn{display:inline-block;margin:12px 6px 0 0;padding:12px 18px;backgroun
 ol,ul{padding-inline-start:20px;opacity:.92}
 hr{border:0;border-top:1px solid #24305a;margin:20px 0}
 small{opacity:.6}</style></head><body><div class="card">
-<img src="${url.origin}/logo.svg" alt="${NAME}" width="84" height="84" style="display:block;margin:0 auto 14px;border-radius:20px;box-shadow:0 8px 24px rgba(56,189,248,0.2)">
+<img src="${url.origin}/logo.png" alt="${NAME}" width="84" height="84" style="display:block;margin:0 auto 14px;border-radius:20px;box-shadow:0 8px 24px rgba(56,189,248,0.2)">
 <h1 style="margin:0 0 6px;font-size:21px;text-align:center">🎬 ${NAME}</h1>
 <p style="opacity:.8;margin:0 0 16px">${(((INDEX.series || {}).items) || []).filter((it) => !isAlias(it[0])).length + jcStandalone('series').length} مسلسل · ${(((INDEX.movies || {}).items) || []).filter((it) => !isAlias(it[0])).length + jcStandalone('movies').length} فيلم · حلقات · بحث · بث مباشر</p>
 <p style="margin:0 0 6px">رابط الأدئون (الصقه في Nuvio أو Stremio):</p>

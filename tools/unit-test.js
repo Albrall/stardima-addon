@@ -418,7 +418,7 @@ test('Worker Bundle Integration Check', async () => {
   assert.equal(manifestRes.status, 200);
   const manifest = await manifestRes.json();
   assert.equal(manifest.version, pkg.version);
-  assert.match(manifest.logo, /logo\.svg/);
+  assert.match(manifest.logo, /logo\.png$/);
   assert.match(manifest.background, /background\.svg/);
   const catalogIds = manifest.catalogs.map(c => c.id);
   assert.ok(catalogIds.includes('stardima-new'));
@@ -434,6 +434,16 @@ test('Worker Bundle Integration Check', async () => {
   assert.equal(logoRes.headers.get('content-type'), 'image/svg+xml');
   const logoText = await logoRes.text();
   assert.match(logoText, /<svg/);
+
+  // The active manifest serves the selected add-on artwork as a real PNG.
+  const logoPngRes = await worker.fetch(new Request('http://localhost:7000/logo.png'), {}, { waitUntil: () => {} });
+  assert.equal(logoPngRes.status, 200);
+  assert.equal(logoPngRes.headers.get('content-type'), 'image/png');
+  assert.equal(logoPngRes.headers.get('access-control-allow-origin'), '*');
+  const servedLogo = Buffer.from(await logoPngRes.arrayBuffer());
+  const sourceLogo = fs.readFileSync(path.join(__dirname, '../assets/addon-logo.png'));
+  assert.deepEqual(servedLogo, sourceLogo, 'Worker logo bytes must match the checked-in PNG asset');
+  assert.deepEqual([...servedLogo.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10], 'Logo route must return a PNG signature');
 
   // Test /catalog/series/stardima-spacetoon.json
   const stReq = new Request('http://localhost:7000/catalog/series/stardima-spacetoon.json');
@@ -788,7 +798,7 @@ test('Dima standalone shelf works with all upstream requests offline', async () 
     assert.equal(first.metas.length, 100);
     assert.ok(first.metas.every(m => /^https:\/\//.test(m.poster)), 'Every Dima card has an HTTPS poster or local fallback');
     const digimon = first.metas.find(m => m.id === 'dimatoon-digimon-adventure-part-1');
-    assert.ok(!digimon.poster.endsWith('/logo.svg'), 'Known series uses exact-title cached artwork rather than a mismatched edition');
+    assert.ok(!digimon.poster.endsWith('/logo.png'), 'Known series uses exact-title cached artwork rather than the generic addon logo');
     const digimonMeta = await request(`/meta/series/${digimon.id}.json`);
     assert.equal(digimonMeta.meta.poster, digimon.poster, 'Detail and catalog artwork agree');
     const second = await request('/catalog/series/dimatoon/skip=100.json');
