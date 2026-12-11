@@ -3,7 +3,7 @@
 const ALLOWED_TARGET_DOMAINS = [
   'stardima.com', 'stardima.net', 'cartoon.com.im', 'stardima.com.im',
   'hyperwatching.com', 'strema.top', 'iimag.top', 'savefiles.org', 'jcartoon.top',
-  'themoviedb.org', 'tmdb.org', 'tnmr.org', 'voe.sx', 'mp4upload.com',
+  'themoviedb.org', 'tmdb.org', 'tnmr.org', 'lulustream.com', 'luplaylu.com', 'voe.sx', 'mp4upload.com',
   'uqload.to', 'uqload.co', 'uqload.io', 'uqload.ws', 'uqload.vc', 'uqload.is', 'uqload.com',
   'mixdrop.top', 'mxdrop.click', 'mxcontent.net', 'mixdrop.co', 'mixdrop.to', 'mixdrop.sx', 'mixdrop.is', 'mixdrop.bz', 'mixdrop.ch', 'mixdrop.ms', 'mixdrop.gl',
   'goodstream.one', 'goodstream.co', 'streamhg.com', 'hgcloud.to', 'streamwish.to', 'streamwish.com',

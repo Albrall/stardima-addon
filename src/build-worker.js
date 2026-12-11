@@ -78,13 +78,19 @@ for (const k in tmdbByKey) {
   const isMovie = movieSlugs.has(k) || k.startsWith('jcartoon-');
   if ((isSeries && movieId) || (isMovie && !movieId)) delete tmdbByKey[k];
 }
-// One external TMDB id may have been assigned to duplicate uploads. Keep exactly
-// one route, preferring the work without an IMDb id (otherwise it would be unreachable).
+// One external TMDB id may be attached to both a Stardima catalog record and a
+// JCartoon record. Prefer a current Stardima catalog key whenever one exists:
+// JCartoon series episode rows are intentionally omitted from this bundle while
+// that source is unavailable, so choosing its key can hide playable Stardima
+// episodes for the same work. Within the preferred source set, keep the existing
+// no-IMDb preference so TMDB-only records remain reachable.
 const tmdbGroups = {};
 for (const k in tmdbByKey) (tmdbGroups[tmdbByKey[k]] ||= []).push(k);
 for (const keys of Object.values(tmdbGroups)) {
   if (keys.length < 2) continue;
-  const keep = keys.find(k => !(idsData.map || {})[k]) || keys[0];
+  const stardimaKeys = keys.filter(k => seriesSlugs.has(k) || movieSlugs.has(k));
+  const candidates = stardimaKeys.length ? stardimaKeys : keys;
+  const keep = candidates.find(k => !(idsData.map || {})[k]) || candidates[0];
   for (const k of keys) if (k !== keep) delete tmdbByKey[k];
 }
 const tmdbPacked = Object.entries(tmdbByKey).map(([k, v]) => k + '=' + v).join(',');

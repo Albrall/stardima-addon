@@ -9,7 +9,7 @@ const stardima = require('./stardima');
 const { probeMedia } = require('./media-probe');
 const { withTimeout, mapLimit } = require('./async-tools');
 const { fetchAllowed, isAllowedProxyUrl, readResponseText, readResponseJson } = require('./safe-fetch');
-const { resolveHost, unwrapEmbed, UA } = require('./hosts');
+const { resolveHost, unwrapEmbed, UA, mediaRequestHeaders } = require('./hosts');
 
 function decodeEntities(s) {
   return (s || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/\\\//g, '/').trim();
@@ -164,9 +164,12 @@ async function verifyServer(srv, ms = 9000) {
     let r = null;
     try { r = await resolveHost(srv.embedUrl); } catch (e) { r = null; }
     if (!r || !r.url) continue;
+    // Uqload can resolve to a short taunt/promo HLS asset rather than the upload.
+    // Never treat that teaser as the requested episode.
+    if (/uqload|strema\.top/i.test((srv.name || '') + ' ' + (srv.embedUrl || ''))
+        && /\/taunt\/promo\//i.test(r.url)) return false;
     try {
-      const headers = { 'User-Agent': UA, Accept: '*/*' };
-      if (r.referer) headers.Referer = r.referer;
+      const headers = mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' });
       if (await probeMedia(r.url, { headers, timeout: ms })) return r;
     } catch (e) { /* try once more */ }
   }

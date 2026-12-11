@@ -77,6 +77,11 @@ test('Safe fetch revalidates every redirect and applies browser-style POST downg
   assert.equal(safeFetch.isAllowedProxyUrl('https://mixdrop.co:8443/file'), false);
   assert.equal(safeFetch.isAllowedProxyUrl('https://site.word.tn/video.mp4', ['site.word.tn']), true);
   assert.equal(safeFetch.isAllowedProxyUrl('https://not-site.word.tn/video.mp4', ['site.word.tn']), false);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://lulustream.com/e/qzo743fgg29c'), true);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://luplaylu.com/e/qzo743fgg29c'), true);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://iimag.top/embed2/?id=https%3A%2F%2Flulustream.com%2Fe%2Fqzo743fgg29c'), true);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://lulustream.com.attacker.example/e/qzo743fgg29c'), false);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://luplaylu.com.attacker.example/e/qzo743fgg29c'), false);
 
   const callerController = new AbortController();
   const aborted = safeFetch.fetchAllowed('https://mixdrop.co/slow', { signal: callerController.signal }, 1000,
@@ -104,6 +109,54 @@ test('Bounded response readers reject oversized and stalled upstream bodies', as
   assert.equal(cancelled, true, 'A timed-out upstream body must be cancelled');
 });
 
+test('Lulustream follows its player redirect and uses canonical CDN headers', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  const initial = 'https://lulustream.com/e/qzo743fgg29c';
+  const final = 'https://luplaylu.com/e/qzo743fgg29c';
+  const media = 'https://ab12.tnmr.org/stream/master.m3u8';
+  try {
+    globalThis.fetch = async (input, options) => {
+      const url = String(input);
+      calls.push({ url, redirect: options.redirect, headers: options.headers });
+      if (url === initial) return new Response(null, { status: 302, headers: { location: final } });
+      if (url === final) return new Response(`<script>file="${media}"</script>`);
+      throw new Error('Unexpected fetch ' + url);
+    };
+    const resolved = await hosts.resolveHost(initial);
+    assert.equal(resolved.url, media);
+    assert.equal(resolved.type, 'hls');
+    assert.equal(resolved.referer, 'https://lulustream.com/');
+    assert.deepEqual(calls.map(call => call.url), [initial, final]);
+    assert.ok(calls.every(call => call.redirect === 'manual'));
+    assert.ok(calls.every(call => call.headers.get('referer') === 'https://lulustream.com/'));
+    assert.ok(calls.every(call => call.headers.get('origin') === 'https://lulustream.com'));
+    assert.equal(hosts.canonicalReferer(final), 'https://lulustream.com/');
+    assert.deepEqual(hosts.mediaRequestHeaders('https://luplaylu.com/e/file', { Accept: '*/*' }), {
+      Accept: '*/*', Referer: 'https://lulustream.com/', Origin: 'https://lulustream.com',
+    });
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Uqload embed requests use the provider Referer and Origin, not Hyperwatching', async () => {
+  const originalFetch = globalThis.fetch;
+  const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';
+  const promo = 'https://strm1.uqload.vc/taunt/promo/master.m3u8';
+  let request;
+  try {
+    globalThis.fetch = async (input, options) => {
+      request = { url: String(input), headers: options.headers };
+      return new Response(`<script>file="${promo}"</script>`);
+    };
+    const resolved = await hosts.resolveHost(embed);
+    assert.equal(resolved.url, promo);
+    assert.equal(resolved.referer, 'https://uqload.vc/');
+    assert.equal(request.url, embed);
+    assert.equal(request.headers.get('referer'), 'https://uqload.vc/');
+    assert.equal(request.headers.get('origin'), 'https://uqload.vc');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('Embed-page resolution accepts allowlisted redirects and blocks redirects to arbitrary hosts', async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
@@ -112,7 +165,7 @@ test('Embed-page resolution accepts allowlisted redirects and blocks redirects t
   try {
     globalThis.fetch = async (input, options) => {
       const url = String(input);
-      calls.push({ url, redirect: options.redirect });
+      calls.push({ url, redirect: options.redirect, headers: options.headers });
       if (url === initial) return new Response(null, { status: 302, headers: { location: final } });
       if (url === final) return new Response('<script>file="https://cdn.stardima.com/video.mp4"</script>');
       throw new Error('Unexpected fetch ' + url);
@@ -121,6 +174,8 @@ test('Embed-page resolution accepts allowlisted redirects and blocks redirects t
     assert.equal(resolved.url, 'https://cdn.stardima.com/video.mp4');
     assert.deepEqual(calls.map(call => call.url), [initial, final]);
     assert.ok(calls.every(call => call.redirect === 'manual'));
+    assert.ok(calls.every(call => call.headers.get('referer') === 'https://mixdrop.co/'));
+    assert.ok(calls.every(call => call.headers.get('origin') === 'https://mixdrop.co'));
 
     calls.length = 0;
     globalThis.fetch = async (input, options) => {
@@ -849,8 +904,8 @@ test('Dima backup requires exact mapped season and episode', async () => {
   const stream = context.dimaStreams('mapped', 2, 1)[0];
   assert.equal(stream.name, 'ديما تون — احتياطي');
   assert.ok(!stream.name.includes('✓'));
-  assert.ok(source.includes('const finalStreams = [...directFast, ...cloudFallback, ...jcFirst, ...direct];'),
-    'Primary sources must precede Dima backup');
+  assert.ok(source.includes('const finalStreams = [...luluProxy, ...directFast, ...luluDirect, ...cloudFallback, ...jcFirst, ...direct, ...externalLinks];'),
+    'The in-app Lulustream route and primary playable sources must precede Dima backup and external-only pages must come last');
 });
 
 test('Media probe rejects error pages and verifies HLS media bytes', async () => {
@@ -899,6 +954,7 @@ test('Server verification cache is episode-specific and expires', async () => {
       if (name === './stardima') return {};
       if (name === './hosts') return {
         UA: 'test', unwrapEmbed: u => u, resolveHost: async url => ({ url: url + '/media', type: 'mp4' }),
+        mediaRequestHeaders: hosts.mediaRequestHeaders,
       };
       if (name === './media-probe') return { probeMedia: async () => true };
       if (name === './safe-fetch') return safeFetch;
@@ -962,6 +1018,75 @@ test('Unavailable playback returns an honest informational row, not a video', as
     const unsafe = await worker.fetch(new Request('https://addon.example/playback-help?reason=%3Cscript%3Ebad%3C/script%3E'), {}, {});
     assert.ok(!(await unsafe.text()).includes('<script>'));
   } finally { globalThis.fetch = original; }
+});
+
+test('TMDB collisions route to the playable Stardima record and keep TMDB episode IDs', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const originalFetch = globalThis.fetch;
+  const sourceBase = 'https://stardima-s7.stardima.com.im';
+  const sourceSlug = '69c55b0a05de4';
+  const calls = [];
+  globalThis.fetch = async input => {
+    const url = String(input);
+    calls.push(url);
+    const parsed = new URL(url);
+    if (parsed.origin === sourceBase) {
+      if (parsed.pathname === `/tvshow/${sourceSlug}`) {
+        return new Response(`<meta property="og:title" content="المقاتل النبيل"><a href="/tvshow/${sourceSlug}/play/100">play</a>`);
+      }
+      if (parsed.pathname === `/tvshow/${sourceSlug}/play/100`) {
+        return new Response('<div data-season-id="200" data-season-number="1"></div>');
+      }
+      if (parsed.pathname === '/series/season/200') {
+        return new Response(JSON.stringify({ episodes: [{ id: 123, episode_number: 1, title: 'الحلقة الأولى' }] }), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (parsed.pathname === '/series/episode/123') {
+        return new Response(JSON.stringify({ episode: { watch_url: 'https://v2.hyperwatching.com/watch/tmdb-regression', can_watch: true } }), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (parsed.pathname === '/mosalsalat' || parsed.pathname === '/aflam') {
+        return new Response(JSON.stringify({ videos: [], pagination: { last_page: 1 } }), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+    }
+    if (url === 'https://v2.hyperwatching.com/watch/tmdb-regression') {
+      const page = JSON.stringify({ props: { video: { hashid: 'tmdb-hash', servers: [{ id: 'one', name: 'Uqload' }] } } }).replaceAll('"', '&quot;');
+      return new Response(`<div data-page="${page}"></div>`);
+    }
+    if (url === 'https://v2.hyperwatching.com/embed/tmdb-hash/server/one/url') {
+      return new Response(JSON.stringify({ watch_url: 'https://uqload.io/embed-tmdb-regression.html' }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url === 'https://uqload.io/embed-tmdb-regression.html') {
+      return new Response('var video_url="https://cdn.stardima.com/tmdb-regression.mp4";');
+    }
+    if (url === 'https://cdn.stardima.com/tmdb-regression.mp4') {
+      return new Response(new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0, 105, 115, 111, 109]), {
+        status: 206,
+        headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-19/1000' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const request = path => worker.fetch(new Request('https://addon.example' + path), {}, { waitUntil() {} });
+  try {
+    const metaResponse = await request('/meta/series/tmdb%3A20351.json');
+    assert.equal(metaResponse.status, 200);
+    const { meta } = await metaResponse.json();
+    assert.equal(meta.id, 'tmdb:20351', 'The public metadata identity remains TMDB');
+    assert.equal(meta.videos[0]?.id, 'tmdb:20351:1:1', 'Episode IDs stay in the same TMDB identity space');
+
+    const streamResponse = await request(`/stream/series/${encodeURIComponent(meta.videos[0].id)}.json`);
+    assert.equal(streamResponse.status, 200);
+    const { streams } = await streamResponse.json();
+    assert.ok(calls.includes(`${sourceBase}/tvshow/${sourceSlug}`), 'TMDB 20351 must resolve through its Stardima catalog key');
+    assert.ok(streams.some(stream => stream.url === 'https://cdn.stardima.com/tmdb-regression.mp4'));
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test('Dima presentation fixes names without changing episode identity or backup eligibility', async () => {

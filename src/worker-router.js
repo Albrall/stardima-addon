@@ -7,21 +7,19 @@ const {
   searchCatalog, compactPoster, decodePoster, byTitleAr, normTitle,
 } = require('./lib/stardima');
 const { getServers, getMovieServers, orderServers, serverHealth, serverResolved } = require('./lib/resolver');
-const { resolveHost, unwrapEmbed, UA } = require('./lib/hosts');
+const { resolveHost, unwrapEmbed, UA, mediaRequestHeaders } = require('./lib/hosts');
 const {
   isPermittedHost, isAllowedProxyUrl, fetchAllowed, readResponseText, readResponseJson,
 } = require('./lib/safe-fetch');
 const { withTimeout, mapLimit, LruCache } = require('./lib/async-tools');
 
 const NAME = 'كرتون زمان';
-// Measured again after the move off Cloudflare (2026-10-12), on Deno Deploy:
-//   Mixdrop  ✓ mp4, answers from this host
-//   Uqload   ✓ HLS — reachable only after unwrapping the strema.top wrapper
-//   Streamhg ✗ player is an obfuscated bootstrap; every guessed API path is 522/404
-//   Savefiles ✗ "file is no longer available" for every sample
-//   Lulustream ✗ the CDN behind it (tnmr.org) 403s the segments
-// Anything still listed here gets a warning label instead of being hidden.
-const DEAD_FROM_EDGE = /lulustream|savefiles|hgcloud|streamhg/i;
+// Historical probes after the move off Cloudflare (2026-10-12), on Deno Deploy:
+//   Mixdrop  ✓ MP4 on one sample; Uqload ✓ HLS after unwrapping its wrapper
+//   Streamhg/Savefiles failed on the tested samples (not a host-wide verdict)
+// Lulustream's old 403 was measured without the Origin header its CDN expects;
+// do not keep that stale result as a host-level dead label.
+const DEAD_FROM_EDGE = /savefiles|hgcloud|streamhg/i;
 const VERSION = '3.11.0';
 const ID = 'community.stardima';
 const CHUNK_SIZE = 450; // items per chunked catalog
@@ -2065,12 +2063,33 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       const copyKey = String(t.label || 'default').toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, '-').replace(/^-|-$/g, '') || 'default';
       const episodeFilename = (srv) => `stardima-${copyKey}-${sourceKey(srv.name)}-S${String(playbackSeason).padStart(2, '0')}E${String(playbackEpisode).padStart(2, '0')}.mp4`;
       const bingeGroup = (srv) => `stardima|${copyKey}|${sourceKey(srv.name)}`;
+      const isUqloadServer = (srv) => /uqload|strema\.top/i.test(
+        (srv.name || '') + ' ' + (srv.embedUrl || '') + ' ' + (unwrapEmbed(srv.embedUrl) || ''),
+      );
+      const isLulustreamServer = (srv) => /lulustream|luplaylu\.com/i.test(
+        (srv.name || '') + ' ' + (srv.embedUrl || '') + ' ' + (unwrapEmbed(srv.embedUrl) || ''),
+      );
+      const embedProxyPath = (srv) => isLulustreamServer(srv) ? '/proxy/embed.m3u8' : '/proxy/embed';
       for (const srv of (list || [])) {
-        // a host we just proved dead is not offered at all — tapping it only wastes your time
-        if (serverHealth(srv) === 'bad') { failed.push(srv); continue; }
-        // wrappers aside, judge the host that actually serves the file
+        // Wrappers aside, judge the host that actually serves the file.
         const realUrl = unwrapEmbed(srv.embedUrl);
-        const edgeDead = DEAD_FROM_EDGE.test((srv.name || '') + ' ' + (realUrl || ''));
+        const isUqload = isUqloadServer(srv);
+        const health = serverHealth(srv);
+        // This episode's tested Uqload response is a promo HLS asset, not verified
+        // episode media. Keep the official player as an external-only fallback; do not
+        // imply that a paid plan is compatible with this addon or Nuvio.
+        if (isUqload && health !== 'ok') {
+          if (health === 'bad') failed.push(srv);
+          const marks = qh ? ' · ' + arabicNum(qh) + 'p' : '';
+          rows.push({
+            name: srv.name + marks + ' · فتح خارجي',
+            title: (t.label ? t.label + ' · ' : '') + 'رابط Uqload غير متحقق كوسيط للحلقة داخل Nuvio؛ هذا يفتح مشغل المصدر فقط، وتوافق أي خطة مدفوعة غير مثبت',
+            externalUrl: realUrl || srv.embedUrl,
+          });
+          continue;
+        }
+        if (health === 'bad') { failed.push(srv); continue; }
+        const edgeDead = health !== 'ok' && DEAD_FROM_EDGE.test((srv.name || '') + ' ' + (realUrl || ''));
         const bits = [];
         if (t.label) bits.push(t.label);
         if (edgeDead) bits.push('قد لا يعمل');
@@ -2083,11 +2102,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         const baseName = srv.name + (marks.length ? ' · ' + marks.join(' · ') : '');
         const baseTitle = bits.length ? bits.join(' · ') : (srv.is_vip ? 'VIP' : srv.name);
         if (resolved && resolved.url) {
-          const requestHeaders = { 'User-Agent': UA };
-          if (resolved.referer) {
-            requestHeaders.Referer = resolved.referer;
-            try { requestHeaders.Origin = new URL(resolved.referer).origin; } catch (e) { /* optional */ }
-          }
+          const requestHeaders = mediaRequestHeaders(resolved.referer, { 'User-Agent': UA, Accept: '*/*' });
           rows.push({
             name: baseName + ' · مباشر',
             title: baseTitle + ' · تشغيل فوري بدون بروكسي',
@@ -2104,7 +2119,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         rows.push({
           name: baseName + ' · سحابي',
           title: baseTitle + ' · عبر السحابة (Cloudflare)',
-          url: `${origin}/proxy/embed?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
+          url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
           behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
         });
         shownHere++;
@@ -2113,14 +2128,16 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       // backoff and often gets through where the quick probe did not, so offer the best
       // of them anyway — clearly marked, never with a ✓ it did not earn.
       if (!shownHere && failed.length) {
-        const srv = failed[0];
-        const marks = qh && /uqload|strema\.top/i.test((srv.name || '') + ' ' + (srv.embedUrl || '')) ? ' · ' + arabicNum(qh) + 'p' : '';
-        rows.push({
-          name: srv.name + marks,
-          title: 'ما جاوب في الفحص السريع — قد يشتغل عند التشغيل',
-          url: `${origin}/proxy/embed?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
-          behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
-        });
+        // Uqload is represented by its official page above, not another gated HLS retry.
+        const srv = failed.find(candidate => !isUqloadServer(candidate));
+        if (srv) {
+          rows.push({
+            name: srv.name + (isLulustreamServer(srv) ? ' · سحابي' : ''),
+            title: 'ما جاوب في الفحص السريع — قد يشتغل عند التشغيل',
+            url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
+            behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
+          });
+        }
       }
       return rows;
     });
@@ -2137,16 +2154,24 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       }
     } catch (e) { /* no direct copy for this one */ }
     await withTimeout(jcTask, Math.max(0, jcDeadline - Date.now()), undefined);
-    const directFast = collected.filter((s) => (s.name || '').includes('مباشر'));
-    const cloudFallback = collected.filter((s) => !(s.name || '').includes('مباشر'));
-    const finalStreams = [...directFast, ...cloudFallback, ...jcFirst, ...direct];
+    const isLuluStream = (s) => /lulustream|luplaylu/i.test(s.name || '');
+    const luluProxy = collected.filter((s) => isLuluStream(s) && (s.name || '').includes('سحابي') && s.url);
+    const luluDirect = collected.filter((s) => isLuluStream(s) && (s.name || '').includes('مباشر') && s.url);
+    const luluRows = new Set([...luluProxy, ...luluDirect]);
+    const directFast = collected.filter((s) => (s.name || '').includes('مباشر') && !luluRows.has(s));
+    const externalLinks = collected.filter((s) => !!s.externalUrl && !s.url);
+    const cloudFallback = collected.filter((s) => !(s.name || '').includes('مباشر') && !s.externalUrl && !luluRows.has(s));
+    // Lulustream may bind signed playlists to the resolver's egress IP, so its
+    // in-app HLS proxy goes first; the header-bearing direct media URL stays as backup.
+    const finalStreams = [...luluProxy, ...directFast, ...luluDirect, ...cloudFallback, ...jcFirst, ...direct, ...externalLinks];
     if (!finalStreams.length) return playbackUnavailable(sourceUnavailable ? 'source_unavailable' : 'no_sources', url.origin);
     return streamJson({ streams: finalStreams });
   }
 
 
-  // /proxy/embed?u=<b64url embed> — resolve the host embed FRESH at playback time
-  if (path === '/proxy/embed') {
+  // Resolve the host embed fresh at playback time. The .m3u8 alias helps native
+  // players recognize Lulustream's HLS response before reading its MIME headers.
+  if (path === '/proxy/embed' || path === '/proxy/embed.m3u8') {
     const embedUrl = unb64url(url.searchParams.get('u') || '');
     if (!embedUrl) return textResponse('missing embed', 400);
     if (!isPermittedHost(embedUrl) || !isPermittedHost(unwrapEmbed(embedUrl))) return textResponse('forbidden embed domain', 403);
@@ -2162,7 +2187,9 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         if (!r || !r.url) { lastStatus = 404; continue; }
         if (!isAllowedProxyUrl(r.url)) return textResponse('forbidden resolved target', 403);
         if (r.type === 'hls') {
-          const fetched = await fetchAllowed(r.url, { headers: { 'User-Agent': UA, Referer: r.referer, Accept: '*/*' } }, 12000);
+          const fetched = await fetchAllowed(r.url, {
+            headers: mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' }),
+          }, 12000);
           if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
           if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
           const up = fetched.response;
@@ -2185,7 +2212,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
             },
           });
         }
-        const hdrs = { 'User-Agent': UA, Referer: r.referer, Accept: '*/*' };
+        const hdrs = mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' });
         const range = req.headers.get('range'); if (range) hdrs.Range = range;
         const fetched = await fetchAllowed(r.url, { headers: hdrs }, 20000);
         if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
@@ -2213,8 +2240,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     // Validate protocol, credentials, port, and host before contacting the upstream.
     if (!isAllowedProxyUrl(target)) return textResponse('forbidden target domain', 403);
     try {
-      const hdrs = { 'User-Agent': UA, Accept: '*/*' };
-      if (referer) hdrs.Referer = referer;
+      const hdrs = mediaRequestHeaders(referer, { 'User-Agent': UA, Accept: '*/*' });
       const range = req.headers.get('range'); if (range) hdrs.Range = range;
       // Segments are fetched hundreds of times per episode and the video CDNs drop the
       // odd request, which the player shows as a stall. Retry those, never a real 404.
