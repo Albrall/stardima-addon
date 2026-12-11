@@ -15,7 +15,7 @@ if (!/^https?:\/\//.test(base)) throw new Error('Set ADDON_URL to the instance b
 const allowedHosts = [...new Set([new URL(base).hostname, ...ALLOWED_TARGET_DOMAINS, 'site.word.tn'])];
 const report = { checkedAt: new Date().toISOString(), addon: base, samples: [], targetEpisode: null, limitations: [
   'Media bytes and byte seeking only; no Nuvio device/decoder playback test.',
-  'The target check validates a full-length HLS playlist and its first segment/key, not every segment or dub identity.',
+  'The target series/season/episode metadata is checked, but media bytes do not prove the underlying video or dub matches that metadata.',
 ] };
 const get = async path => {
   const start = performance.now();
@@ -203,7 +203,8 @@ async function diagnoseDirectLulustream(source) {
 
 async function checkTargetEpisode() {
   const row = {
-    id: 'stardima:video-78:2268', expectedEpisode: 'اسرار ليلى - الحلقة 1',
+    id: 'stardima:video-78:2268', expectedSeriesTitle: 'اسرار ليلى',
+    expectedSeason: 1, expectedEpisodeNumber: 1, expectedEpisode: 'اسرار ليلى - الحلقة 1',
     expectedDurationSeconds: 1359, sources: [], ok: false,
   };
   report.targetEpisode = row;
@@ -211,8 +212,15 @@ async function checkTargetEpisode() {
     const metaResponse = await get('/meta/series/' + encodeURIComponent('stardima:video-78') + '.json');
     const episode = (metaResponse.data.meta?.videos || []).find(video => video.id === row.id);
     row.seriesTitle = metaResponse.data.meta?.name || null;
-    row.episodeTitle = episode?.title || null;
+    row.sourceEpisodeLabel = episode?.title || null;
+    row.metadataSeason = episode?.season ?? null;
+    row.metadataEpisodeNumber = episode?.episode ?? null;
+    row.metadataIdentityOk = !!episode
+      && row.seriesTitle === row.expectedSeriesTitle
+      && Number(episode.season) === row.expectedSeason
+      && Number(episode.episode) === row.expectedEpisodeNumber;
     if (!episode) throw new Error('Target episode is missing from series metadata');
+    if (!row.metadataIdentityOk) throw new Error('Target metadata does not match the expected series, season and episode');
 
     const { data: listing } = await get('/stream/series/' + encodeURIComponent(row.id) + '.json');
     const streams = listing.streams || [];
