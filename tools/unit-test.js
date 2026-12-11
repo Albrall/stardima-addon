@@ -109,7 +109,7 @@ test('Bounded response readers reject oversized and stalled upstream bodies', as
   assert.equal(cancelled, true, 'A timed-out upstream body must be cancelled');
 });
 
-test('Lulustream follows its player redirect and uses canonical CDN headers', async () => {
+test('Lulustream uses its luplaylu player alias and canonical CDN headers', async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
   const initial = 'https://lulustream.com/e/qzo743fgg29c';
@@ -119,7 +119,6 @@ test('Lulustream follows its player redirect and uses canonical CDN headers', as
     globalThis.fetch = async (input, options) => {
       const url = String(input);
       calls.push({ url, redirect: options.redirect, headers: options.headers });
-      if (url === initial) return new Response(null, { status: 302, headers: { location: final } });
       if (url === final) return new Response(`<script>file="${media}"</script>`);
       throw new Error('Unexpected fetch ' + url);
     };
@@ -127,8 +126,9 @@ test('Lulustream follows its player redirect and uses canonical CDN headers', as
     assert.equal(resolved.url, media);
     assert.equal(resolved.type, 'hls');
     assert.equal(resolved.referer, 'https://lulustream.com/');
-    assert.deepEqual(calls.map(call => call.url), [initial, final]);
+    assert.deepEqual(calls.map(call => call.url), [final], 'Use the player alias directly instead of failing on the canonical upload hostname');
     assert.ok(calls.every(call => call.redirect === 'manual'));
+    assert.equal(hosts.normalizeLulustreamPlayerUrl(initial), final);
     assert.ok(calls.every(call => call.headers.get('referer') === 'https://lulustream.com/'));
     assert.ok(calls.every(call => call.headers.get('origin') === 'https://lulustream.com'));
     assert.equal(hosts.canonicalReferer(final), 'https://lulustream.com/');

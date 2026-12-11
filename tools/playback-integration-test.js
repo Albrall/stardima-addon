@@ -297,7 +297,6 @@ test('Lulustream HLS proxy preserves the canonical Referer and Origin for playli
   globalThis.fetch = async (input, options = {}) => {
     const url = String(input);
     requests.push({ url, headers: options.headers });
-    if (url === embed) return new Response(null, { status: 302, headers: { location: player } });
     if (url === player) return new Response(`<script>file="${master}"</script>`);
     if (url === master) return new Response(
       `#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n${segment}\n#EXT-X-ENDLIST\n`,
@@ -320,7 +319,8 @@ test('Lulustream HLS proxy preserves the canonical Referer and Origin for playli
     assert.equal(media.status, 200);
     assert.equal(media.headers.get('content-type'), 'video/mp2t');
     assert.equal((await media.arrayBuffer()).byteLength, 376);
-    for (const url of [embed, player, master, segment]) {
+    assert.ok(!requests.some(row => row.url === embed), 'Resolve through luplaylu.com instead of the unusable canonical upload host');
+    for (const url of [player, master, segment]) {
       const request = requests.find(row => row.url === url);
       assert.ok(request, 'Expected upstream request to ' + new URL(url).hostname);
       assert.equal(headerValue(request.headers, 'referer'), 'https://lulustream.com/');
@@ -517,7 +517,7 @@ test('Permitted wrappers cannot resolve arbitrary inner domains', async () => {
   assert.equal(resolveResponse.status, 403);
 });
 
-test('Lulustream iimag wrapper passes the embed allowlist and its HLS playlist is rewritten', async () => {
+test('Lulustream iimag wrapper normalizes to the player alias and rewrites HLS', async () => {
   const { default: worker } = await import('../worker-addon.js');
   const originalFetch = globalThis.fetch;
   const calls = [];
@@ -527,7 +527,6 @@ test('Lulustream iimag wrapper passes the embed allowlist and its HLS playlist i
   globalThis.fetch = async (url, options) => {
     url = String(url);
     calls.push({ url, headers: options.headers });
-    if (url === player) return new Response(null, { status: 302, headers: { location: alias } });
     if (url === alias) return new Response(`<script>file="${media}"</script>`);
     if (url === media) return new Response(`#EXTM3U
 #EXTINF:10,
@@ -546,7 +545,7 @@ chunk.ts
     const playlist = await response.text();
     assert.match(playlist, /#EXTM3U/);
     assert.ok(playlist.includes('https://addon.example/proxy?u='));
-    assert.deepEqual(calls.map(call => call.url), [player, alias, media]);
+    assert.deepEqual(calls.map(call => call.url), [alias, media]);
     for (const call of calls) {
       assert.equal(headerValue(call.headers, 'referer'), 'https://lulustream.com/');
       assert.equal(headerValue(call.headers, 'origin'), 'https://lulustream.com');

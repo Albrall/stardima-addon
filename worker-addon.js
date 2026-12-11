@@ -3044,6 +3044,17 @@ function canonicalReferer(value) {
   const origin = canonicalOrigin(value);
   return origin ? origin + '/' : null;
 }
+function normalizeLulustreamPlayerUrl(value) {
+  try {
+    const url = new URL(String(value));
+    if (url.hostname.toLowerCase() === 'lulustream.com' || url.hostname.toLowerCase() === 'www.lulustream.com') {
+      // The current player page is served by this alias; resolving the canonical
+      // upload host from Workers can return no player HTML even though the alias works.
+      url.hostname = 'luplaylu.com';
+    }
+    return url.href;
+  } catch (e) { return value; }
+}
 // The media CDNs for Lulustream require both Referer and Origin. The redirect
 // host (luplaylu.com) is an alias; use the service's canonical origin so the
 // signed HLS playlist and every segment see the same browser-style headers.
@@ -3171,8 +3182,15 @@ function unwrapEmbed(u) {
 async function resolveHost(embedUrl, depth = 0) {
   if (!embedUrl || depth > 2) return null;
   const inner = depth === 0 ? unwrapEmbed(embedUrl) : embedUrl;
-  const r = await resolveHostInner(inner, depth);
+  const playerUrl = normalizeLulustreamPlayerUrl(inner);
+  const r = await resolveHostInner(playerUrl, depth);
   if (r) return r;
+  // Some mirrors still serve the original hostname; use it only after trying the
+  // player alias, then fall back to the outer wrapper as before.
+  if (playerUrl !== inner) {
+    const original = await resolveHostInner(inner, depth);
+    if (original) return original;
+  }
   // a wrapper that gave us a dead inner link may still work the long way round
   return inner !== embedUrl ? resolveHostInner(embedUrl, depth) : null;
 }
@@ -3222,6 +3240,7 @@ async function resolveHostInner(embedUrl, depth) {
 module.exports = {
   resolveHost, unwrapEmbed, extractCandidates, normalizeUrl, UA,
   isLulustreamHost, canonicalOrigin, canonicalReferer, mediaRequestHeaders,
+  normalizeLulustreamPlayerUrl,
 };
 
   },
