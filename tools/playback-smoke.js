@@ -130,12 +130,24 @@ function safeMediaUrl(value) {
   return url.href;
 }
 
+function sanitizeDiagnostic(value) {
+  return String(value || '')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[url]')
+    .replace(/\b(token|sig|signature|expires|key)=([A-Za-z0-9._~+\/=:-]+)/gi, '$1=[redacted]')
+    .replace(/\b[A-Za-z0-9_-]{48,}\b/g, '[redacted]')
+    .replace(/\s+/g, ' ').trim().slice(0, 180);
+}
+
 async function fetchBytes(url, headers, limit, timeoutMs, range) {
   const target = safeMediaUrl(url);
   const requestHeaders = { ...headers };
   if (range) requestHeaders.Range = range;
   const response = await fetch(target, { signal: AbortSignal.timeout(timeoutMs), headers: requestHeaders });
-  if (!response.ok) throw new Error(`Media request HTTP ${response.status}`);
+  if (!response.ok) {
+    let detail = '';
+    try { detail = sanitizeDiagnostic(new TextDecoder().decode(await readWithLimit(response.clone(), 1024))); } catch {}
+    throw new Error(`Media request HTTP ${response.status}${detail ? ': ' + detail : ''}`);
+  }
   return { response, bytes: await readWithLimit(response, limit) };
 }
 
