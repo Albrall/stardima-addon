@@ -7,6 +7,7 @@ import { createDecipheriv } from 'node:crypto';
 const require = createRequire(import.meta.url);
 const { probeMedia } = require('../src/lib/media-probe.js');
 const { ALLOWED_TARGET_DOMAINS } = require('../src/lib/safe-fetch.js');
+const { UA, mediaRequestHeaders } = require('../src/lib/hosts.js');
 const base = (process.env.ADDON_URL || '').replace(/\/$/, '');
 if (!/^https?:\/\//.test(base)) throw new Error('Set ADDON_URL to the instance being validated');
 // Direct Dima backups use this CDN rather than the Worker proxy's allowlist.
@@ -167,6 +168,24 @@ async function loadMediaPlaylist(url, headers) {
   throw new Error('Too many nested HLS variant playlists');
 }
 
+async function diagnoseDirectLulustream(source) {
+  try {
+    const alias = 'https://luplaylu.com/e/qzo743fgg29c';
+    const { data } = await get('/resolve/' + encodeURIComponent(alias));
+    source.directResolverType = data.type || null;
+    if (!data.url || data.type !== 'hls') throw new Error('Resolver did not return an HLS media URL');
+    const headers = mediaRequestHeaders(data.referer || 'https://lulustream.com/', {
+      'User-Agent': UA, Accept: '*/*',
+    });
+    const loaded = await loadMediaPlaylist(data.url, headers);
+    source.directManifestStatus = loaded.status;
+    source.directManifestContentType = loaded.contentType;
+    source.directDurationSeconds = Math.round(loaded.playlist.duration);
+    source.directSegmentCount = loaded.playlist.segments.length;
+    source.directManifestOk = true;
+  } catch (error) { source.directManifestError = error.message; }
+}
+
 async function checkTargetEpisode() {
   const row = {
     id: 'stardima:video-78:2268', expectedEpisode: 'اسرار ليلى - الحلقة 1',
@@ -189,6 +208,10 @@ async function checkTargetEpisode() {
       const provider = /lulustream|luplaylu/i.test(stream.name || '') ? 'Lulustream' : 'Uqload';
       const source = { name: provider, hasUrl: !!stream.url, ok: false };
       row.sources.push(source);
+      if (provider === 'Lulustream' && !row.directLuluDiagnosed) {
+        row.directLuluDiagnosed = true;
+        await diagnoseDirectLulustream(source);
+      }
       try {
         if (!stream.url) throw new Error('Provider row has no in-app media URL');
         const headers = stream.behaviorHints?.proxyHeaders?.request || {};
