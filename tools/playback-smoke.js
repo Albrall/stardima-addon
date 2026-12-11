@@ -170,19 +170,34 @@ async function loadMediaPlaylist(url, headers) {
 
 async function diagnoseDirectLulustream(source) {
   try {
-    const alias = 'https://luplaylu.com/e/qzo743fgg29c';
-    const { data } = await get('/resolve/' + encodeURIComponent(alias));
+    const playerUrl = 'https://luplaylu.com/e/qzo743fgg29c';
+    const { data } = await get('/resolve/' + encodeURIComponent(playerUrl));
     source.directResolverType = data.type || null;
     if (!data.url || data.type !== 'hls') throw new Error('Resolver did not return an HLS media URL');
-    const headers = mediaRequestHeaders(data.referer || 'https://lulustream.com/', {
+    const baseHeaders = mediaRequestHeaders(data.referer || 'https://lulustream.com/', {
       'User-Agent': UA, Accept: '*/*',
     });
-    const loaded = await loadMediaPlaylist(data.url, headers);
-    source.directManifestStatus = loaded.status;
-    source.directManifestContentType = loaded.contentType;
-    source.directDurationSeconds = Math.round(loaded.playlist.duration);
-    source.directSegmentCount = loaded.playlist.segments.length;
-    source.directManifestOk = true;
+    const trials = [
+      { name: 'canonical-lulustream', headers: baseHeaders },
+      { name: 'luplaylu-origin', headers: { ...baseHeaders, Referer: 'https://luplaylu.com/', Origin: 'https://luplaylu.com' } },
+      { name: 'luplaylu-player-page', headers: { ...baseHeaders, Referer: playerUrl, Origin: 'https://luplaylu.com' } },
+      { name: 'no-origin-or-referer', headers: { 'User-Agent': UA, Accept: '*/*' } },
+    ];
+    source.directHeaderTrials = [];
+    for (const trial of trials) {
+      try {
+        const loaded = await loadMediaPlaylist(data.url, trial.headers);
+        source.directHeaderTrials.push({ name: trial.name, status: loaded.status, ok: true });
+        source.directHeaderVariant = trial.name;
+        source.directManifestContentType = loaded.contentType;
+        source.directDurationSeconds = Math.round(loaded.playlist.duration);
+        source.directSegmentCount = loaded.playlist.segments.length;
+        source.directManifestOk = true;
+        return;
+      } catch (error) {
+        source.directHeaderTrials.push({ name: trial.name, ok: false, error: error.message });
+      }
+    }
   } catch (error) { source.directManifestError = error.message; }
 }
 
