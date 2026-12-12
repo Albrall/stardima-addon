@@ -40,9 +40,11 @@ It found zero public movie posts; that is not proof there are no films elsewhere
 - General series search and the unified Stardima catalog still include Dima
   works without creating duplicate cards for exact-coverage legacy mappings.
 - For an existing audit-eligible exact-title mapping, the stream list places
-  Dima first only when the same part and episode coordinate exists; Stardima
-  playback options remain after it. Excluded mappings never get promoted, and
-  absent Dima coordinates do not fall through to another episode. No new
+  Dima first only when Stardima metadata explicitly supplies positive integer
+  part/season and episode numbers and that exact coordinate exists in Dima.
+  Missing season metadata is not assumed to mean part 1. Stardima playback
+  options remain after Dima; excluded mappings and missing coordinates never
+  get promoted, and there is no fallback to another episode. No new
   title/edition mappings were approved. Exact titles and matching numbers do
   not certify an identical dub, edit, or episode content.
 - 168 native groups have every episode URL **and number** covered by one legacy
@@ -75,7 +77,7 @@ Dima catalog paging, offline independence, legacy IDs, duplicate suppression,
 invalid part/episode rejection, and audited mapping eligibility are covered by
 `tools/unit-test.js`; playback ordering and non-promotion of excluded or missing
 coordinates are covered by `tools/playback-integration-test.js`. For this branch,
-`npm run build`, `npm test` (54/54), `npm run check`, and `npm run audit:dima`
+`npm run build`, `npm test` (55/55), `npm run check`, and `npm run audit:dima`
 pass. Live bytes, Range seeking and next-source hints are technical samples, not
 full decoding/TV autoplay guarantees.
 

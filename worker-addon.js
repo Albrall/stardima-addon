@@ -758,6 +758,12 @@ function jcStreams(fresh, origin, label, group) {
 // The embedded audit admits exact normalized-title mappings only. At runtime we
 // also require the same part and episode coordinate to exist in Dima's index.
 // This priority does not certify matching dubs/edits or live media availability.
+function dimaCoordinate(value) {
+  const numeric = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+  return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : null;
+}
 function dimaEpisode(slug, season, episode) {
   const D = INDEX.dima;
   if (!D || !D.series || !D.playbackMap) return null;
@@ -765,25 +771,25 @@ function dimaEpisode(slug, season, episode) {
   if (i == null) return null;
   const s = D.series[i];
   if (!s || !s.parts) return null;
-  const want = parseInt(episode, 10);
-  if (!want || want < 1) return null;
-  // Never flatten across parts: a missing season must not play another season.
-  const sea = Number(season);
-  if (!Number.isInteger(sea) || sea < 1 || !Number.isInteger(Number(episode))) return null;
-  const part = s.parts.find((p) => p.p === sea && p.e.includes(want));
-  const hit = part ? { p: part, n: want } : null;
-  if (!hit) return null;
-  const file = (hit.p.x && hit.p.x[hit.n]) || `${hit.p.f}-${hit.n}.mp4`;
-  return `${hit.p.b}${file}`;
+  const sea = dimaCoordinate(season);
+  const want = dimaCoordinate(episode);
+  // Both source coordinates must be explicit; never default a missing season to part 1.
+  if (sea == null || want == null) return null;
+  const part = s.parts.find((p) => p.p === sea && Array.isArray(p.e) && p.e.includes(want));
+  if (!part) return null;
+  const file = (part.x && part.x[want]) || `${part.f}-${want}.mp4`;
+  return `${part.b}${file}`;
 }
 function dimaStreams(slug, season, episode) {
-  const u = dimaEpisode(slug, season, episode);
+  const sea = dimaCoordinate(season);
+  const ep = dimaCoordinate(episode);
+  const u = sea != null && ep != null ? dimaEpisode(slug, sea, ep) : null;
   if (!u) return [];
   return [{
     name: 'ديما تون · مباشر — أساسي مؤقتًا',
-    title: `الجزء ${season} الحلقة ${episode} — رابط ديما تون`,
+    title: `الجزء ${sea} الحلقة ${ep} — رابط ديما تون`,
     url: u,
-    behaviorHints: { notWebReady: true, bingeGroup: 'dimatoon-primary|' + slug, filename: `dimatoon-${slug}-S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}.mp4` },
+    behaviorHints: { notWebReady: true, bingeGroup: 'dimatoon-primary|' + slug, filename: `dimatoon-${slug}-S${String(sea).padStart(2, '0')}E${String(ep).padStart(2, '0')}.mp4` },
   }];
 }
 
@@ -1839,7 +1845,11 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       meta.videos = keys.map((k) => {
         const sN = Number(k.split(':')[0]) || 1; const eN = Number(k.split(':')[1]) || 1;
         const v = own.get(k);
-        if (v) return { ...v, id: /^(?:tt\d+|tmdb:\d+)$/.test(responseMetaId) ? `${responseMetaId}:${sN}:${eN}` : 'stardima:' + spine + ':' + epIdOf(v) };
+        if (v) {
+          const publicVideo = { ...v };
+          delete publicVideo.seasonExplicit;
+          return { ...publicVideo, id: /^(?:tt\d+|tmdb:\d+)$/.test(responseMetaId) ? `${responseMetaId}:${sN}:${eN}` : 'stardima:' + spine + ':' + epIdOf(v) };
+        }
         // episode exists only in another edition → play it from there
         const list = epMap[k] || [];
         const pick = list.find((x) => x[0] !== spine) || list[0];
@@ -2156,11 +2166,13 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     let dimaPrimary = [];
     try {
       if (type === 'series') {
-        let epNo = null, season = 1;
         const mm = await seriesMeta(slug);
         const v = ((mm && mm.videos) || []).find((x) => String(x.episodeId || String(x.id).split(':').pop()) === String(useEpId));
-        if (v) { epNo = v.episode || null; season = v.season || 1; }
-        if (epNo != null) dimaPrimary = dimaStreams(slug, season, epNo);
+        // Inferred listing-order seasons are for display only. Dima linking requires
+        // an explicit season label and both exact coordinates from the source metadata.
+        if (v && v.seasonExplicit === true && v.season != null && v.episode != null) {
+          dimaPrimary = dimaStreams(slug, v.season, v.episode);
+        }
       }
     } catch (e) { /* no eligible Dima source for this episode */ }
     await withTimeout(jcTask, Math.max(0, jcDeadline - Date.now()), undefined);
@@ -2705,12 +2717,18 @@ async function getSeriesMeta(slug, { signal, strict = false } = {}) {
       throw new Error('series season ' + s.id + ' has no episode list');
     }
     const eps = (epData && Array.isArray(epData.episodes) && epData.episodes) || [];
-    const numMatch = (s.label || '').match(/(\d+)/);
-    const sNum = numMatch ? parseInt(numMatch[1], 10) : index + 1;
+    const normalizedSeasonLabel = String(s.label || '').replace(/[٠-٩۰-۹]/g, d =>
+      String(d.codePointAt(0) - (d >= '۰' ? 0x06f0 : 0x0660)));
+    const numMatch = normalizedSeasonLabel.match(/(\d+)/);
+    const parsedSeason = numMatch ? Number(numMatch[1]) : NaN;
+    const seasonExplicit = Number.isSafeInteger(parsedSeason) && parsedSeason > 0;
+    // Keep the listing-order fallback for catalog display/legacy clients, but mark it
+    // as inferred so it can never authorize cross-source Dima playback.
+    const sNum = seasonExplicit ? parsedSeason : index + 1;
     return eps.map(ep => ({
       id: 'series:' + slug + ':' + ep.id,
       title: decodeEntities(ep.title || ('الحلقة ' + ep.episode_number)),
-      season: sNum, episode: ep.episode_number, episodeId: ep.id, slug,
+      season: sNum, seasonExplicit, episode: ep.episode_number, episodeId: ep.id, slug,
     }));
   });
   meta.videos = seasonVideos.flat();

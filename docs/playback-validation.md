@@ -4,7 +4,7 @@ Date: 2026-11-28. This is sampled technical validation, not certification of the
 
 ## Deterministic checks
 
-`npm test` runs 54 unit/integration tests, including:
+`npm test` runs 55 unit/integration tests, including:
 
 - media signatures vs HTML/error pages; HLS playlist-to-segment traversal;
 - Lulustream redirect handling and canonical Referer/Origin on probe, playlist and segment requests;
@@ -15,7 +15,7 @@ Date: 2026-11-28. This is sampled technical validation, not certification of the
 - bounded parallel server discovery and upload-pending handling;
 - parallel edition lookup, shared raw metadata and discovery across viewers;
 - unmodified season/episode coordinates and separate presentation aliases;
-- Dima-first ordering only for an audit-eligible exact-title mapping with an exact part/episode coordinate; Stardima alternatives remain, excluded/missing mappings are not promoted, and outage/login/pending scenarios stay honest;
+- Dima-first ordering only for an audit-eligible exact-title mapping with explicit positive-integer part/season and episode coordinates; a missing season is not defaulted to part 1, Stardima alternatives remain, excluded/missing mappings are not promoted, and outage/login/pending scenarios stay honest;
 - shared direct/cloud source groups and per-episode filenames;
 - forwarding Range and retaining 206/Content-Range;
 - empty metadata retry instead of poisoning the detail cache;

@@ -374,12 +374,18 @@ async function getSeriesMeta(slug, { signal, strict = false } = {}) {
       throw new Error('series season ' + s.id + ' has no episode list');
     }
     const eps = (epData && Array.isArray(epData.episodes) && epData.episodes) || [];
-    const numMatch = (s.label || '').match(/(\d+)/);
-    const sNum = numMatch ? parseInt(numMatch[1], 10) : index + 1;
+    const normalizedSeasonLabel = String(s.label || '').replace(/[٠-٩۰-۹]/g, d =>
+      String(d.codePointAt(0) - (d >= '۰' ? 0x06f0 : 0x0660)));
+    const numMatch = normalizedSeasonLabel.match(/(\d+)/);
+    const parsedSeason = numMatch ? Number(numMatch[1]) : NaN;
+    const seasonExplicit = Number.isSafeInteger(parsedSeason) && parsedSeason > 0;
+    // Keep the listing-order fallback for catalog display/legacy clients, but mark it
+    // as inferred so it can never authorize cross-source Dima playback.
+    const sNum = seasonExplicit ? parsedSeason : index + 1;
     return eps.map(ep => ({
       id: 'series:' + slug + ':' + ep.id,
       title: decodeEntities(ep.title || ('الحلقة ' + ep.episode_number)),
-      season: sNum, episode: ep.episode_number, episodeId: ep.id, slug,
+      season: sNum, seasonExplicit, episode: ep.episode_number, episodeId: ep.id, slug,
     }));
   });
   meta.videos = seasonVideos.flat();

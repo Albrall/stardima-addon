@@ -420,6 +420,40 @@ test('Strict series metadata rejects a failed season request while normal metada
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('Inferred season order stays display-only while explicit Arabic season digits remain usable', async () => {
+  const originalFetch = globalThis.fetch;
+  let seasonLabel = 'موسم غير مرقم';
+  globalThis.fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname === '/tvshow/season-check') {
+      return new Response('<meta property="og:title" content="Season check"><a href="/tvshow/season-check/play/123">play</a>', {
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url.pathname === '/tvshow/season-check/play/123') {
+      return new Response(`<div data-season-id="9" data-season-number="${seasonLabel}"></div>`, {
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url.pathname === '/series/season/9') {
+      return new Response(JSON.stringify({ episodes: [{ id: '456', title: 'الحلقة الأولى', episode_number: 1 }] }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    throw new Error('Unexpected mocked URL ' + url.pathname);
+  };
+  try {
+    const inferred = await stardima.getSeriesMeta('season-check');
+    assert.equal(inferred.videos[0].season, 1, 'Keep the old listing-order number for display compatibility');
+    assert.equal(inferred.videos[0].seasonExplicit, false, 'Do not treat inferred listing order as source evidence');
+
+    seasonLabel = 'الموسم ٢';
+    const explicit = await stardima.getSeriesMeta('season-check');
+    assert.equal(explicit.videos[0].season, 2);
+    assert.equal(explicit.videos[0].seasonExplicit, true, 'Normalize explicit Arabic-Indic digits before linking');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('Arabic Collation Sorting (byTitleAr - Arabic before English/Numbers)', () => {
   const titles = ['CatDog', 'سبيستون', '101 مئة مرقش', 'أبطال', 'بائع الحليب', 'Ben 10', 'توم وجيري'];
   titles.sort(stardima.byTitleAr);
@@ -890,7 +924,7 @@ test('Dima-first playback requires an eligible mapping and exact part/episode', 
   const fs = await import('node:fs');
   const vm = await import('node:vm');
   const source = fs.readFileSync(path.join(__dirname, '../src/worker-router.js'), 'utf8');
-  const start = source.indexOf('function dimaEpisode(');
+  const start = source.indexOf('function dimaCoordinate(');
   const end = source.indexOf('// Independent Dima shelf:', start);
   const context = vm.createContext({ INDEX: { dima: {
     map: { mapped: 0 }, playbackMap: { mapped: 0 }, series: [{ parts: [
@@ -903,7 +937,9 @@ test('Dima-first playback requires an eligible mapping and exact part/episode', 
   assert.equal(context.dimaEpisode('mapped', 2, 1), 'https://media.example/two/special.mp4');
   for (const [slug, season, episode] of [
     ['unknown', 1, 1], ['mapped', 3, 1], ['mapped', 1, 2], ['mapped', 1, '1junk'],
+    ['mapped', null, 1], ['mapped', undefined, 1], ['mapped', '1e0', 1],
   ]) assert.equal(context.dimaEpisode(slug, season, episode), null);
+  assert.equal(context.dimaStreams('mapped', null, 1).length, 0, 'A missing source season cannot default to Dima part 1');
   const stream = context.dimaStreams('mapped', 2, 1)[0];
   assert.equal(stream.name, 'ديما تون · مباشر — أساسي مؤقتًا');
   assert.ok(!stream.name.includes('✓'));

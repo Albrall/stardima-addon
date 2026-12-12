@@ -120,7 +120,8 @@ test('Hyperwatching discovery is concurrent, stable and skips pending uploads', 
 });
 
 function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, serverName = 'test', serverHealthValue = 'ok',
-  dimaEligible = true, dimaEpisodes = [1, 2] } = {}) {
+  dimaEligible = true, dimaEpisodes = [1, 2], omitSeason = false, seasonValue = 1,
+  seasonExplicit = true, omitEpisode = false } = {}) {
   let metaCalls = 0, serverCalls = 0, active = 0, peak = 0;
   const family = { sec: 'series', members: [{ slug: 'show', label: 'مدبلج' }, { slug: 'copy', label: 'نسخة أخرى' }] };
   const index = {
@@ -146,7 +147,10 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
         metaCalls++; await delay(5);
         if (emptyFirst && metaCalls === 1) return { name: 'مسلسل الاختبار', videos: [] };
         return { name: 'مسلسل الاختبار', type: 'series', videos: [1, 2].map(n => ({
-          id: 'series:' + slug + ':' + (100 + n), episodeId: String(100 + n), season: 1, episode: n,
+          id: 'series:' + slug + ':' + (100 + n), episodeId: String(100 + n),
+          ...(!omitSeason ? { season: seasonValue } : {}),
+          seasonExplicit,
+          ...(!omitEpisode ? { episode: n } : {}),
         })) };
       } };
       if (name === './lib/resolver') return {
@@ -189,7 +193,8 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
 test('Full stream route prefers eligible Dima then preserves Stardima alternatives and next-episode hints', async () => {
   const { request, stats } = routerFixture();
   // A /meta visit populates raw metadata without letting its rewritten public IDs corrupt playback.
-  await request('/meta/series/stardima:show.json');
+  const detail = await request('/meta/series/stardima:show.json');
+  assert.equal(detail.meta.videos[0].seasonExplicit, undefined, 'Internal season provenance is not exposed in public metadata');
   const one = await request('/stream/series/stardima:show:101.json');
   const two = await request('/stream/series/stardima:show:102.json');
   assert.equal(stats().metaCalls, 1, 'Reuse raw metadata from the detail screen and next episode');
@@ -205,14 +210,23 @@ test('Full stream route prefers eligible Dima then preserves Stardima alternativ
   }
 });
 
-test('Dima is not promoted for excluded title mappings or missing part/episode coordinates', async () => {
-  for (const options of [{ dimaEligible: false }, { dimaEpisodes: [2] }]) {
+test('Dima is not promoted for excluded mappings or missing/mismatched exact part and episode coordinates', async () => {
+  for (const options of [
+    { dimaEligible: false },
+    { dimaEpisodes: [2] },
+    { omitSeason: true },
+    { seasonExplicit: false },
+    { seasonValue: 0 },
+    { seasonValue: '1e0' },
+    { seasonValue: 2 },
+    { omitEpisode: true },
+  ]) {
     const { request } = routerFixture(options);
     const result = await request('/stream/series/stardima:show:101.json');
-    assert.equal(result.streams.length, 4);
+    assert.equal(result.streams.length, 4, JSON.stringify(options));
     assert.ok(result.streams[0].url.startsWith('https://host.example/101'),
-      'Without an eligible exact Dima coordinate, the usual Stardima source stays first');
-    assert.ok(!result.streams.some(stream => stream.name === 'ديما تون · مباشر — أساسي مؤقتًا'));
+      'Without an eligible mapping and both exact coordinates, the usual Stardima source stays first');
+    assert.ok(!result.streams.some(stream => stream.name === 'ديما تون · مباشر — أساسي مؤقتًا'), JSON.stringify(options));
   }
 });
 
