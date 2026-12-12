@@ -3081,7 +3081,7 @@ module.exports = { resolveEpisode, getServers, getMovieServers, orderServers, ho
 // search the unpacked + raw HTML for an HLS (.m3u8) or progressive (.mp4) URL.
 
 const { unpackAll } = __req("lib/unpacker.js");
-const { fetchAllowed, readResponseText } = __req("lib/safe-fetch.js");
+const { fetchAllowed, readResponseText, isPermittedHost } = __req("lib/safe-fetch.js");
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const UQLOAD_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36';
@@ -3227,11 +3227,50 @@ function pick(cand, referer) {
   if (mp4) return { url: mp4, type: 'mp4', referer };
   return null;
 }
+function normalizeUqloadMediaUrl(raw, pageUrl) {
+  let value = String(raw || '').trim()
+    .replace(/&amp;/gi, '&')
+    .replace(/\\u002f/gi, '/')
+    .replace(/\\x2f/gi, '/')
+    .replace(/\\\//g, '/');
+  if (/^https?%3a/i.test(value) || /^%2f%2f/i.test(value)) {
+    try { value = decodeURIComponent(value); } catch (e) { /* retain the raw candidate */ }
+  }
+  if (value.startsWith('//')) value = 'https:' + value;
+  try {
+    const parsed = new URL(value, pageUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol) || !isPermittedHost(parsed.href)
+        || !/\.(?:m3u8|mp4)(?:$|[?#])/i.test(parsed.href) || isUqloadPromoUrl(parsed.href)) return null;
+    return parsed.href;
+  } catch (e) { return null; }
+}
+function findUqloadMaster(blob, pageUrl) {
+  const normalized = String(blob || '')
+    .replace(/\\u002f/gi, '/')
+    .replace(/\\x2f/gi, '/')
+    .replace(/\\\//g, '/');
+  const patterns = [
+    /\bfile\b["']?\s*[:=]\s*["']([^"']*master\.m3u8[^"']*)["']/gi,
+    /(?:https?:)?\/\/strm\d*\.uqload\.[a-z]{2,}\/[^"'\\\s<>]*master\.m3u8[^"'\\\s<>]*/gi,
+  ];
+  for (const source of [normalized, blob]) {
+    for (const pattern of patterns) {
+      for (const match of source.matchAll(pattern)) {
+        const candidate = normalizeUqloadMediaUrl(match[1] || match[0], pageUrl);
+        if (candidate && /\.m3u8(?:$|[?#])/i.test(candidate)) return candidate;
+      }
+    }
+  }
+  return null;
+}
 function scan(html, pageUrl) {
   const blob = unpackAll(html) + '\n' + html;
   const cand = extractCandidates(blob);
-  let hit = pick(cand, canonicalReferer(pageUrl) || new URL(pageUrl).origin + '/');
-  if (hit) return hit;
+  const hit = pick(cand, canonicalReferer(pageUrl) || new URL(pageUrl).origin + '/');
+  if (isUqloadHost(pageUrl)) {
+    const url = (hit && normalizeUqloadMediaUrl(hit.url, pageUrl)) || findUqloadMaster(blob, pageUrl);
+    if (url) return { url, type: /\.m3u8(?:$|[?#])/i.test(url) ? 'hls' : 'mp4', referer: canonicalReferer(pageUrl) };
+  } else if (hit) return hit;
   const inner = blob.match(/https?:\/\/[^"'\s\\<>]+?\/embed[^"'\s\\<>]*/i);
   return inner ? { inner: inner[0], html, pageUrl } : null;
 }

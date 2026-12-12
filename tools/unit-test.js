@@ -177,6 +177,23 @@ test('Uqload prefers its full HLS source when the embed also contains a promo UR
     assert.equal(request.headers.get('referer'), 'https://uqload.vc/');
   } finally { globalThis.fetch = originalFetch; }
 });
+test('Uqload-specific parser decodes escaped master URLs without returning the promo playlist', async () => {
+  const originalFetch = globalThis.fetch;
+  const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';
+  const episode = 'https://strm2.uqload.vc/hls2/file/master.m3u8?token=fixture';
+  const escaped = episode.replaceAll('/', '\\u002F');
+  try {
+    globalThis.fetch = async input => {
+      assert.equal(String(input), embed);
+      return new Response(`<script>player={sources:[{file:"${escaped}"}]}</script>`);
+    };
+    const resolved = await hosts.resolveHost(embed);
+    assert.equal(resolved.url, episode);
+    assert.equal(resolved.type, 'hls');
+    assert.equal(resolved.referer, 'https://uqload.vc/');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('Embed-page resolution accepts allowlisted redirects and blocks redirects to arbitrary hosts', async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
