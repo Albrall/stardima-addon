@@ -7,6 +7,15 @@ const { unpackAll } = require('./unpacker');
 const { fetchAllowed, readResponseText } = require('./safe-fetch');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const UQLOAD_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36';
+function isUqloadHost(value) {
+  try {
+    const host = new URL(String(value)).hostname.toLowerCase();
+    return ['uqload.vc', 'uqload.io', 'uqload.net', 'uqload.com', 'uqload.to', 'uqload.co', 'uqload.ws', 'uqload.is']
+      .some(domain => host === domain || host.endsWith('.' + domain));
+  } catch (e) { return false; }
+}
+function userAgentFor(value) { return isUqloadHost(value) ? UQLOAD_UA : UA; }
 
 function isLulustreamHost(value) {
   try {
@@ -104,7 +113,7 @@ function parseForm(html) {
   }
   return { action, fields };
 }
-async function submitForm(pageUrl, html, ms = 15000) {
+async function submitForm(pageUrl, html, ms = 15000, userAgent = UA) {
   const f = parseForm(html);
   if (!f) return null;
   const action = normalizeUrl(new URL(f.action, pageUrl).href);
@@ -112,7 +121,7 @@ async function submitForm(pageUrl, html, ms = 15000) {
     .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
   try {
     const pageHeaders = {
-      'User-Agent': UA, 'Referer': pageUrl, 'Accept': '*/*',
+      'User-Agent': userAgent, 'Referer': pageUrl, 'Accept': '*/*',
       'Content-Type': 'application/x-www-form-urlencoded',
     };
     const origin = canonicalOrigin(pageUrl);
@@ -187,13 +196,14 @@ async function resolveHost(embedUrl, depth = 0) {
 
 async function resolveHostInner(embedUrl, depth) {
   if (!embedUrl || depth > 2) return null;
+  const userAgent = userAgentFor(embedUrl);
   let html, effective = embedUrl;
   try {
     // Fetch each provider's player as a same-origin embed. Some (notably
     // Uqload and Lulustream) return a different media asset when Referer/Origin
     // are missing or belong to the aggregator rather than the player host.
     const pageHeaders = mediaRequestHeaders(embedUrl, {
-      'User-Agent': UA,
+      'User-Agent': userAgent,
       'Accept-Language': 'en-US,en;q=0.9',
       Accept: 'text/html,application/xhtml+xml',
     });
@@ -209,7 +219,7 @@ async function resolveHostInner(embedUrl, depth) {
 
   // 2) "validating" interstitial: POST the form, then extract from the player page
   if (/<form/i.test(html)) {
-    const sub = await submitForm(effective, html);
+    const sub = await submitForm(effective, html, 15000, userAgent);
     if (sub) {
       const r2 = scan(sub.html, sub.url);
       if (r2 && r2.url) return r2;
@@ -228,7 +238,7 @@ async function resolveHostInner(embedUrl, depth) {
 }
 
 module.exports = {
-  resolveHost, unwrapEmbed, extractCandidates, normalizeUrl, UA,
-  isLulustreamHost, canonicalOrigin, canonicalReferer, mediaRequestHeaders,
+  resolveHost, unwrapEmbed, extractCandidates, normalizeUrl, UA, UQLOAD_UA, userAgentFor,
+  isUqloadHost, isLulustreamHost, canonicalOrigin, canonicalReferer, mediaRequestHeaders,
   normalizeLulustreamPlayerUrl,
 };

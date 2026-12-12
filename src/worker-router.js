@@ -7,7 +7,7 @@ const {
   searchCatalog, compactPoster, decodePoster, byTitleAr, normTitle,
 } = require('./lib/stardima');
 const { getServers, getMovieServers, orderServers, serverHealth, serverResolved } = require('./lib/resolver');
-const { resolveHost, unwrapEmbed, UA, mediaRequestHeaders } = require('./lib/hosts');
+const { resolveHost, unwrapEmbed, UA, userAgentFor, mediaRequestHeaders } = require('./lib/hosts');
 const {
   isPermittedHost, isAllowedProxyUrl, fetchAllowed, readResponseText, readResponseJson,
 } = require('./lib/safe-fetch');
@@ -1168,7 +1168,7 @@ async function selfCheck() {
     for (const srv of list.slice(0, 3)) {
       const r = await resolveHost(srv.embedUrl);
       if (!r || !r.url) continue;
-      const hdr = { 'User-Agent': UA, Referer: r.referer, Accept: '*/*' };
+      const hdr = { 'User-Agent': userAgentFor(r.url), Referer: r.referer, Accept: '*/*' };
       const nonTag = (t) => String(t).split(/\r?\n/).find((l) => l && !l.startsWith('#'));
       const first = await fetchAllowed(r.url, { headers: hdr }, 15000);
       if (first.forbidden || first.tooManyRedirects || !first.response.ok) continue;
@@ -2101,7 +2101,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           if (direct && direct.url && ['hls', 'mp4'].includes(direct.type)
               && isAllowedProxyUrl(direct.url) && !/\/taunt\/promo\//i.test(direct.url)) {
             const requestHeaders = mediaRequestHeaders(direct.referer || 'https://uqload.vc/', {
-              'User-Agent': UA, Accept: '*/*',
+              'User-Agent': userAgentFor(direct.url), Accept: '*/*',
             });
             rows.push({
               name: srv.name + marks + ' · مباشر تجريبي',
@@ -2151,7 +2151,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         const baseName = srv.name + (marks.length ? ' · ' + marks.join(' · ') : '');
         const baseTitle = bits.length ? bits.join(' · ') : (srv.is_vip ? 'VIP' : srv.name);
         if (resolved && resolved.url) {
-          const requestHeaders = mediaRequestHeaders(resolved.referer, { 'User-Agent': UA, Accept: '*/*' });
+          const requestHeaders = mediaRequestHeaders(resolved.referer, { 'User-Agent': userAgentFor(resolved.url), Accept: '*/*' });
           rows.push({
             name: baseName + ' · مباشر',
             title: baseTitle + ' · تشغيل فوري بدون بروكسي',
@@ -2241,7 +2241,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         if (!isAllowedProxyUrl(r.url)) return textResponse('forbidden resolved target', 403);
         if (r.type === 'hls') {
           const fetched = await fetchAllowed(r.url, {
-            headers: mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' }),
+            headers: mediaRequestHeaders(r.referer, { 'User-Agent': userAgentFor(r.url), Accept: '*/*' }),
           }, 12000);
           if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
           if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
@@ -2265,7 +2265,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
             },
           });
         }
-        const hdrs = mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' });
+        const hdrs = mediaRequestHeaders(r.referer, { 'User-Agent': userAgentFor(r.url), Accept: '*/*' });
         const range = req.headers.get('range'); if (range) hdrs.Range = range;
         const fetched = await fetchAllowed(r.url, { headers: hdrs }, 20000);
         if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
@@ -2293,7 +2293,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     // Validate protocol, credentials, port, and host before contacting the upstream.
     if (!isAllowedProxyUrl(target)) return textResponse('forbidden target domain', 403);
     try {
-      const hdrs = mediaRequestHeaders(referer, { 'User-Agent': UA, Accept: '*/*' });
+      const hdrs = mediaRequestHeaders(referer, { 'User-Agent': userAgentFor(target), Accept: '*/*' });
       const range = req.headers.get('range'); if (range) hdrs.Range = range;
       // Segments are fetched hundreds of times per episode and the video CDNs drop the
       // odd request, which the player shows as a stall. Retry those, never a real 404.

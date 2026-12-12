@@ -153,6 +153,8 @@ test('Uqload embed requests use the provider Referer and reject a promo-only sou
     assert.equal(request.url, embed);
     assert.equal(request.headers.get('referer'), 'https://uqload.vc/');
     assert.equal(request.headers.get('origin'), 'https://uqload.vc');
+    assert.match(request.headers.get('user-agent'), /Chrome\/157\.0\.0\.0/,
+      'Uqload player requests use the current browser UA used by the extractor reference');
   } finally { globalThis.fetch = originalFetch; }
 });
 

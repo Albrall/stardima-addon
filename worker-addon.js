@@ -14,7 +14,7 @@ const {
   searchCatalog, compactPoster, decodePoster, byTitleAr, normTitle,
 } = __req("lib/stardima.js");
 const { getServers, getMovieServers, orderServers, serverHealth, serverResolved } = __req("lib/resolver.js");
-const { resolveHost, unwrapEmbed, UA, mediaRequestHeaders } = __req("lib/hosts.js");
+const { resolveHost, unwrapEmbed, UA, userAgentFor, mediaRequestHeaders } = __req("lib/hosts.js");
 const {
   isPermittedHost, isAllowedProxyUrl, fetchAllowed, readResponseText, readResponseJson,
 } = __req("lib/safe-fetch.js");
@@ -1175,7 +1175,7 @@ async function selfCheck() {
     for (const srv of list.slice(0, 3)) {
       const r = await resolveHost(srv.embedUrl);
       if (!r || !r.url) continue;
-      const hdr = { 'User-Agent': UA, Referer: r.referer, Accept: '*/*' };
+      const hdr = { 'User-Agent': userAgentFor(r.url), Referer: r.referer, Accept: '*/*' };
       const nonTag = (t) => String(t).split(/\r?\n/).find((l) => l && !l.startsWith('#'));
       const first = await fetchAllowed(r.url, { headers: hdr }, 15000);
       if (first.forbidden || first.tooManyRedirects || !first.response.ok) continue;
@@ -2108,7 +2108,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           if (direct && direct.url && ['hls', 'mp4'].includes(direct.type)
               && isAllowedProxyUrl(direct.url) && !/\/taunt\/promo\//i.test(direct.url)) {
             const requestHeaders = mediaRequestHeaders(direct.referer || 'https://uqload.vc/', {
-              'User-Agent': UA, Accept: '*/*',
+              'User-Agent': userAgentFor(direct.url), Accept: '*/*',
             });
             rows.push({
               name: srv.name + marks + ' · مباشر تجريبي',
@@ -2158,7 +2158,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         const baseName = srv.name + (marks.length ? ' · ' + marks.join(' · ') : '');
         const baseTitle = bits.length ? bits.join(' · ') : (srv.is_vip ? 'VIP' : srv.name);
         if (resolved && resolved.url) {
-          const requestHeaders = mediaRequestHeaders(resolved.referer, { 'User-Agent': UA, Accept: '*/*' });
+          const requestHeaders = mediaRequestHeaders(resolved.referer, { 'User-Agent': userAgentFor(resolved.url), Accept: '*/*' });
           rows.push({
             name: baseName + ' · مباشر',
             title: baseTitle + ' · تشغيل فوري بدون بروكسي',
@@ -2248,7 +2248,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         if (!isAllowedProxyUrl(r.url)) return textResponse('forbidden resolved target', 403);
         if (r.type === 'hls') {
           const fetched = await fetchAllowed(r.url, {
-            headers: mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' }),
+            headers: mediaRequestHeaders(r.referer, { 'User-Agent': userAgentFor(r.url), Accept: '*/*' }),
           }, 12000);
           if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
           if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
@@ -2272,7 +2272,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
             },
           });
         }
-        const hdrs = mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' });
+        const hdrs = mediaRequestHeaders(r.referer, { 'User-Agent': userAgentFor(r.url), Accept: '*/*' });
         const range = req.headers.get('range'); if (range) hdrs.Range = range;
         const fetched = await fetchAllowed(r.url, { headers: hdrs }, 20000);
         if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
@@ -2300,7 +2300,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     // Validate protocol, credentials, port, and host before contacting the upstream.
     if (!isAllowedProxyUrl(target)) return textResponse('forbidden target domain', 403);
     try {
-      const hdrs = mediaRequestHeaders(referer, { 'User-Agent': UA, Accept: '*/*' });
+      const hdrs = mediaRequestHeaders(referer, { 'User-Agent': userAgentFor(target), Accept: '*/*' });
       const range = req.headers.get('range'); if (range) hdrs.Range = range;
       // Segments are fetched hundreds of times per episode and the video CDNs drop the
       // odd request, which the player shows as a stall. Retry those, never a real 404.
@@ -3084,6 +3084,15 @@ const { unpackAll } = __req("lib/unpacker.js");
 const { fetchAllowed, readResponseText } = __req("lib/safe-fetch.js");
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const UQLOAD_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36';
+function isUqloadHost(value) {
+  try {
+    const host = new URL(String(value)).hostname.toLowerCase();
+    return ['uqload.vc', 'uqload.io', 'uqload.net', 'uqload.com', 'uqload.to', 'uqload.co', 'uqload.ws', 'uqload.is']
+      .some(domain => host === domain || host.endsWith('.' + domain));
+  } catch (e) { return false; }
+}
+function userAgentFor(value) { return isUqloadHost(value) ? UQLOAD_UA : UA; }
 
 function isLulustreamHost(value) {
   try {
@@ -3181,7 +3190,7 @@ function parseForm(html) {
   }
   return { action, fields };
 }
-async function submitForm(pageUrl, html, ms = 15000) {
+async function submitForm(pageUrl, html, ms = 15000, userAgent = UA) {
   const f = parseForm(html);
   if (!f) return null;
   const action = normalizeUrl(new URL(f.action, pageUrl).href);
@@ -3189,7 +3198,7 @@ async function submitForm(pageUrl, html, ms = 15000) {
     .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
   try {
     const pageHeaders = {
-      'User-Agent': UA, 'Referer': pageUrl, 'Accept': '*/*',
+      'User-Agent': userAgent, 'Referer': pageUrl, 'Accept': '*/*',
       'Content-Type': 'application/x-www-form-urlencoded',
     };
     const origin = canonicalOrigin(pageUrl);
@@ -3264,13 +3273,14 @@ async function resolveHost(embedUrl, depth = 0) {
 
 async function resolveHostInner(embedUrl, depth) {
   if (!embedUrl || depth > 2) return null;
+  const userAgent = userAgentFor(embedUrl);
   let html, effective = embedUrl;
   try {
     // Fetch each provider's player as a same-origin embed. Some (notably
     // Uqload and Lulustream) return a different media asset when Referer/Origin
     // are missing or belong to the aggregator rather than the player host.
     const pageHeaders = mediaRequestHeaders(embedUrl, {
-      'User-Agent': UA,
+      'User-Agent': userAgent,
       'Accept-Language': 'en-US,en;q=0.9',
       Accept: 'text/html,application/xhtml+xml',
     });
@@ -3286,7 +3296,7 @@ async function resolveHostInner(embedUrl, depth) {
 
   // 2) "validating" interstitial: POST the form, then extract from the player page
   if (/<form/i.test(html)) {
-    const sub = await submitForm(effective, html);
+    const sub = await submitForm(effective, html, 15000, userAgent);
     if (sub) {
       const r2 = scan(sub.html, sub.url);
       if (r2 && r2.url) return r2;
@@ -3305,8 +3315,8 @@ async function resolveHostInner(embedUrl, depth) {
 }
 
 module.exports = {
-  resolveHost, unwrapEmbed, extractCandidates, normalizeUrl, UA,
-  isLulustreamHost, canonicalOrigin, canonicalReferer, mediaRequestHeaders,
+  resolveHost, unwrapEmbed, extractCandidates, normalizeUrl, UA, UQLOAD_UA, userAgentFor,
+  isUqloadHost, isLulustreamHost, canonicalOrigin, canonicalReferer, mediaRequestHeaders,
   normalizeLulustreamPlayerUrl,
 };
 

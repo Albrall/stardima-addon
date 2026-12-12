@@ -177,6 +177,7 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
       };
       if (name === './lib/hosts') return {
         UA: 'test', unwrapEmbed: url => url,
+        userAgentFor: url => /uqload/i.test(url) ? 'uqload-test-agent' : 'test',
         resolveHost: async url => /uqload/i.test(url)
           ? { url: uqloadResolvedUrl, type: 'hls', referer: 'https://uqload.vc/' } : null,
         mediaRequestHeaders: hosts.mediaRequestHeaders,
@@ -432,6 +433,7 @@ test('Uqload Worker proxy resolves the embed, applies provider headers and rewri
       assert.ok(request, 'Expected upstream request to ' + new URL(url).hostname);
       assert.equal(headerValue(request.headers, 'referer'), 'https://uqload.vc/');
       assert.equal(headerValue(request.headers, 'origin'), 'https://uqload.vc');
+      assert.match(headerValue(request.headers, 'user-agent'), /Chrome\/157\.0\.0\.0/);
     }
   } finally { globalThis.fetch = originalFetch; }
 });
@@ -516,6 +518,7 @@ test('Embed proxy validates HLS redirects and rewrites URIs from the final allow
       };
       if (name === './lib/hosts') return {
         UA: 'test-agent', unwrapEmbed: value => value,
+        userAgentFor: () => 'test-agent',
         resolveHost: async embedUrl => ({ url: mode === 'hls' ? initial : mediaInitial, type: mode === 'hls' ? 'hls' : 'file', referer: embedUrl }),
         mediaRequestHeaders: hosts.mediaRequestHeaders,
       };
