@@ -43,11 +43,11 @@ The source build, syntax check and offline Dima audit also pass.
 
 ## Live validation
 
-The workflow results below are historical and predate the Dima-first policy in
-this branch. They do not validate the new stream order; the current policy is
-covered by deterministic tests unless a fresh isolated test-worker run is recorded.
+The successful workflow results below are historical and predate the Dima-first
+policy in this branch. The current commit `0338724` was deployed to the isolated
+test Worker in [run 48939274429](https://github.com/Albrall/stardima-addon/actions/runs/48939274429): build, unit tests, syntax checks, and test deployment passed, but the live-playback step failed. Its report artifact was produced, but this session could not download it (the artifact endpoint closed the connection), so the exact failing sample is unconfirmed. Production was not deployed.
 
-Successful verification run (before the final /resolve forbidden-inner-target guard):
+Historical successful verification run (before the final /resolve forbidden-inner-target guard):
 https://github.com/Albrall/stardima-addon/actions/runs/46309431564
 
 Environment: deployed isolated Cloudflare Worker, requested by a GitHub Actions runner. Main/production was not updated by this run. The workflow retains a JSON report without signed video URLs or playback request headers.
