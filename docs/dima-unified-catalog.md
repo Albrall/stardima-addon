@@ -52,6 +52,11 @@ It found zero public movie posts; that is not proof there are no films elsewhere
 - 20 other native groups with usable episodes get source-native `dimanative-ID`
   cards. Some may overlap partially with legacy groups; they deliberately remain
   separate because full coverage was not proven. No title-only collapse.
+- In the current snapshot, the unified catalog exposes the 50 legacy Dima groups
+  without an eligible Stardima mapping plus those 20 native groups as standalone
+  Dima cards. The 68 mapped legacy groups stay deduplicated under their Stardima
+  cards, but their old Dima IDs and the complete dedicated Dima shelf remain
+  available. These counts can change when either census is refreshed.
 - All old `dimatoon-*` metadata and episode IDs remain resolvable even when their
   duplicate card is suppressed from the general catalog.
 - Native groups retain the source's part/season boundary in their name. Within

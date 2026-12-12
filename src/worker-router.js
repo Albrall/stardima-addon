@@ -2087,15 +2087,37 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         const realUrl = unwrapEmbed(srv.embedUrl);
         const isUqload = isUqloadServer(srv);
         const health = serverHealth(srv);
-        // This episode's tested Uqload response is a promo HLS asset, not verified
-        // episode media. Keep the official player as an external-only fallback; do not
-        // imply that a paid plan is compatible with this addon or Nuvio.
+        // Experimental no-proxy Uqload path: resolve a fresh player URL and hand it
+        // to Nuvio with the provider's Referer. Some Workers fail the media probe even
+        // when a client-side player can fetch the same URL. Never expose the known
+        // promo path, and keep the official embed as a fallback for this test.
         if (isUqload && health !== 'ok') {
           if (health === 'bad') failed.push(srv);
           const marks = qh ? ' · ' + arabicNum(qh) + 'p' : '';
+          let direct = null;
+          try {
+            direct = await withTimeout(resolveHost(srv.embedUrl), 4500, null);
+          } catch (e) { direct = null; }
+          if (direct && direct.url && ['hls', 'mp4'].includes(direct.type)
+              && isAllowedProxyUrl(direct.url) && !/\/taunt\/promo\//i.test(direct.url)) {
+            const requestHeaders = mediaRequestHeaders(direct.referer || 'https://uqload.vc/', {
+              'User-Agent': UA, Accept: '*/*',
+            });
+            rows.push({
+              name: srv.name + marks + ' · مباشر تجريبي',
+              title: (t.label ? t.label + ' · ' : '') + 'Uqload مباشر تجريبي مع Referer المصدر؛ بدون بروكسي وسائط، وقد يختلف الدعم حسب مشغل Nuvio',
+              url: direct.url,
+              behaviorHints: {
+                notWebReady: true,
+                bingeGroup: bingeGroup(srv),
+                filename: episodeFilename(srv),
+                proxyHeaders: { request: requestHeaders },
+              },
+            });
+          }
           rows.push({
             name: srv.name + marks + ' · فتح خارجي',
-            title: (t.label ? t.label + ' · ' : '') + 'رابط Uqload غير متحقق كوسيط للحلقة داخل Nuvio؛ هذا يفتح مشغل المصدر فقط، وتوافق أي خطة مدفوعة غير مثبت',
+            title: (t.label ? t.label + ' · ' : '') + 'صفحة Uqload الأصلية كخيار احتياطي',
             externalUrl: realUrl || srv.embedUrl,
           });
           continue;

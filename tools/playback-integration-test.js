@@ -120,6 +120,7 @@ test('Hyperwatching discovery is concurrent, stable and skips pending uploads', 
 });
 
 function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, serverName = 'test', serverHealthValue = 'ok',
+  uqloadResolvedUrl = 'https://strm2.uqload.vc/hls2/episode/master.m3u8?token=fixture',
   dimaEligible = true, dimaEpisodes = [1, 2], omitSeason = false, seasonValue = 1,
   seasonExplicit = true, omitEpisode = false } = {}) {
   let metaCalls = 0, serverCalls = 0, active = 0, peak = 0;
@@ -167,13 +168,17 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
         },
         orderServers: async list => list, serverHealth: () => serverHealthValue,
         serverResolved: srv => serverHealthValue === 'ok' ? ({
-          url: /lulustream/i.test(srv.name || '')
-            ? 'https://ab12.tnmr.org/hls/master.m3u8' : srv.embedUrl + '.mp4',
-          ...( /lulustream/i.test(srv.name || '') ? { referer: 'https://luplaylu.com/' } : {}),
+          url: /uqload/i.test(srv.name || '') ? uqloadResolvedUrl
+            : /lulustream/i.test(srv.name || '')
+              ? 'https://ab12.tnmr.org/hls/master.m3u8' : srv.embedUrl + '.mp4',
+          ...( /uqload/i.test(srv.name || '') ? { type: 'hls', referer: 'https://uqload.vc/' }
+            : /lulustream/i.test(srv.name || '') ? { type: 'hls', referer: 'https://luplaylu.com/' } : {}),
         }) : null,
       };
       if (name === './lib/hosts') return {
         UA: 'test', unwrapEmbed: url => url,
+        resolveHost: async url => /uqload/i.test(url)
+          ? { url: uqloadResolvedUrl, type: 'hls', referer: 'https://uqload.vc/' } : null,
         mediaRequestHeaders: hosts.mediaRequestHeaders,
       };
       throw new Error(name);
@@ -273,26 +278,42 @@ test('Lulustream stays an in-app HLS URL when probing cannot verify encrypted me
   assert.ok(!lulu[0].title.includes('dead') && !lulu[0].title.includes('قد لا يعمل'));
 });
 
-test('Unverified Uqload HLS offers its official player, not another direct-HLS proxy retry', async () => {
+test('Unverified Uqload offers a no-proxy direct test with provider headers plus its embed fallback', async () => {
   for (const serverHealthValue of ['bad', 'unknown']) {
     const { request } = routerFixture({ serverName: 'Uqload', serverHealthValue });
     const result = await request('/stream/series/stardima:show:101.json');
     const uqload = result.streams.filter(s => /uqload/i.test(s.name || ''));
-    assert.equal(uqload.length, 2, 'Keep the official Uqload player link for both playable editions');
-    for (const stream of uqload) {
-      assert.equal(stream.url, undefined, 'Do not route unverified direct HLS through the addon proxy');
+    const direct = uqload.filter(s => s.url);
+    const external = uqload.filter(s => s.externalUrl);
+    assert.equal(direct.length, 2, 'Try a fresh direct Uqload URL for both editions, even if the Worker probe is inconclusive');
+    assert.equal(external.length, 2, 'Keep the official Uqload player as a fallback');
+    for (const stream of direct) {
+      assert.equal(stream.url, 'https://strm2.uqload.vc/hls2/episode/master.m3u8?token=fixture');
+      assert.match(stream.name, /مباشر تجريبي/);
+      assert.equal(stream.behaviorHints.proxyHeaders.request.Referer, 'https://uqload.vc/');
+      assert.equal(stream.behaviorHints.proxyHeaders.request.Origin, 'https://uqload.vc');
+      assert.ok(!stream.url.includes('/taunt/promo/'));
+    }
+    for (const stream of external) {
+      assert.equal(stream.url, undefined);
       assert.match(stream.externalUrl, /^https:\/\/uqload\.vc\/embed-(101|201)\.html$/);
-      assert.match(stream.title, /غير متحقق/);
-      assert.match(stream.title, /توافق أي خطة مدفوعة غير مثبت/);
-      assert.ok(!stream.name.includes('مباشر') && !stream.name.includes('✓'));
     }
     const dima = result.streams.findIndex(s => s.name === 'ديما تون · مباشر — أساسي مؤقتًا');
     assert.equal(dima, 0, 'Eligible Dima is listed first');
-    assert.ok(dima < result.streams.indexOf(uqload[0]),
-      'Keep the Dima-first and in-app alternatives ahead of Uqload pages that open outside Nuvio');
+    assert.ok(dima < result.streams.indexOf(direct[0]), 'Existing playable alternatives stay ahead of the Uqload test row');
   }
 });
 
+test('Uqload promo paths are never offered as direct streams', async () => {
+  const { request } = routerFixture({
+    serverName: 'Uqload', serverHealthValue: 'bad',
+    uqloadResolvedUrl: 'https://strm1.uqload.vc/taunt/promo/master.m3u8',
+  });
+  const result = await request('/stream/series/stardima:show:101.json');
+  const uqload = result.streams.filter(s => /uqload/i.test(s.name || ''));
+  assert.equal(uqload.filter(s => s.url).length, 0, 'Reject the promotional HLS source');
+  assert.equal(uqload.filter(s => s.externalUrl).length, 2, 'Retain the official embed fallback');
+});
 test('Range proxy forwards seeking headers and preserves partial-content response', async () => {
   const { default: worker } = await import('../worker-addon.js');
   const original = globalThis.fetch;
