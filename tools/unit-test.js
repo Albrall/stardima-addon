@@ -138,7 +138,7 @@ test('Lulustream uses its luplaylu player alias and canonical CDN headers', asyn
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('Uqload embed requests use the provider Referer and Origin, not Hyperwatching', async () => {
+test('Uqload embed requests use the provider Referer and reject a promo-only source', async () => {
   const originalFetch = globalThis.fetch;
   const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';
   const promo = 'https://strm1.uqload.vc/taunt/promo/master.m3u8';
@@ -149,14 +149,32 @@ test('Uqload embed requests use the provider Referer and Origin, not Hyperwatchi
       return new Response(`<script>file="${promo}"</script>`);
     };
     const resolved = await hosts.resolveHost(embed);
-    assert.equal(resolved.url, promo);
-    assert.equal(resolved.referer, 'https://uqload.vc/');
+    assert.equal(resolved, null, 'A promo-only embed must not be emitted as episode media');
     assert.equal(request.url, embed);
     assert.equal(request.headers.get('referer'), 'https://uqload.vc/');
     assert.equal(request.headers.get('origin'), 'https://uqload.vc');
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('Uqload prefers its full HLS source when the embed also contains a promo URL', async () => {
+  const originalFetch = globalThis.fetch;
+  const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';
+  const promo = 'https://strm1.uqload.vc/taunt/promo/master.m3u8';
+  const episode = 'https://strm2.uqload.vc/hls2/file/master.m3u8?token=fixture';
+  let request;
+  try {
+    globalThis.fetch = async (input, options) => {
+      request = { url: String(input), headers: options.headers };
+      return new Response(`<script>ad="${promo}";sources=[{file:"${episode}"}]</script>`);
+    };
+    const resolved = await hosts.resolveHost(embed);
+    assert.equal(resolved.url, episode, 'The promo must not shadow a full episode candidate');
+    assert.equal(resolved.type, 'hls');
+    assert.equal(resolved.referer, 'https://uqload.vc/');
+    assert.equal(request.url, embed);
+    assert.equal(request.headers.get('referer'), 'https://uqload.vc/');
+  } finally { globalThis.fetch = originalFetch; }
+});
 test('Embed-page resolution accepts allowlisted redirects and blocks redirects to arbitrary hosts', async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
@@ -1227,6 +1245,42 @@ test('Unified catalog/search includes native Dima and keeps stable legacy routes
     }
     for (const w of library.works.filter(w => w.legacy)) {
       assert.ok(!metas.some(m => m.id === 'dimanative-' + w.id), 'URL-proven legacy group must not duplicate its existing card');
+    }
+
+    // Every Dima work without an eligible Stardima mapping stays discoverable as
+    // its own card, with a direct Dima stream for an exact stored episode.
+    const mappedLegacy = new Set(Object.values(audit.playbackMap));
+    const unlinkedLegacy = legacy.series.filter((_, index) => !mappedLegacy.has(index));
+    const standaloneNative = library.works.filter(w => !w.legacy && w.episodes.some(e => e[2] && e[3]));
+    const independentIds = [
+      ...unlinkedLegacy.map(work => 'dimatoon-' + work.parts[0].f),
+      ...standaloneNative.map(work => 'dimanative-' + work.id),
+    ];
+    assert.equal(new Set(independentIds).size, independentIds.length, 'Standalone Dima cards must have stable unique IDs');
+    for (const work of unlinkedLegacy) {
+      const id = 'dimatoon-' + work.parts[0].f;
+      assert.ok(metas.some(m => m.id === id), `Unlinked Dima legacy work remains in the unified catalog: ${work.n}`);
+      const { meta } = await get('/meta/series/' + id + '.json');
+      assert.ok(meta.videos.length, `Dima legacy metadata remains available: ${work.n}`);
+      const video = meta.videos[0];
+      const part = work.parts.find(p => p.p === video.season);
+      assert.ok(part, `Stored Dima part exists for ${work.n}`);
+      const file = (part.x && part.x[video.episode]) || `${part.f}-${video.episode}.mp4`;
+      const result = await get('/stream/series/' + video.id + '.json');
+      assert.equal(result.streams[0]?.name, 'ديما تون · مباشر', `Standalone route uses Dima directly: ${work.n}`);
+      assert.equal(result.streams[0]?.url, part.b + file, `Standalone route resolves the exact Dima episode: ${work.n}`);
+    }
+    for (const work of standaloneNative) {
+      const id = 'dimanative-' + work.id;
+      assert.ok(metas.some(m => m.id === id), `Native Dima work remains in the unified catalog: ${work.name}`);
+      const { meta } = await get('/meta/series/' + id + '.json');
+      assert.ok(meta.videos.length, `Native Dima metadata remains available: ${work.name}`);
+      const video = meta.videos[0];
+      const episode = work.episodes.find(e => e[1] === video.episode && e[2] && e[3]);
+      assert.ok(episode, `Stored Dima episode exists for ${work.name}`);
+      const result = await get('/stream/series/' + video.id + '.json');
+      assert.equal(result.streams[0]?.name, 'ديما تون · مباشر', `Native route uses Dima directly: ${work.name}`);
+      assert.equal(result.streams[0]?.url, episode[3], `Native route resolves the exact Dima episode: ${work.name}`);
     }
   } finally { globalThis.fetch = original; }
 });

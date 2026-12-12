@@ -128,9 +128,17 @@ async function submitForm(pageUrl, html, ms = 15000) {
   } catch (e) { return null; }
 }
 
+function isUqloadPromoUrl(value) {
+  return /\/taunt\/promo(?:\/|$)/i.test(String(value || ''));
+}
 function pick(cand, referer) {
-  if (cand.m3u8.length) return { url: cand.m3u8[0], type: 'hls', referer };
-  if (cand.mp4.length) return { url: cand.mp4[0], type: 'mp4', referer };
+  // Some Uqload pages expose the short promo playlist alongside the real source.
+  // Prefer a non-promo candidate; if only the promo exists, report no stream rather
+  // than letting callers mistake the ad for the episode.
+  const hls = cand.m3u8.find((url) => !isUqloadPromoUrl(url));
+  if (hls) return { url: hls, type: 'hls', referer };
+  const mp4 = cand.mp4.find((url) => !isUqloadPromoUrl(url));
+  if (mp4) return { url: mp4, type: 'mp4', referer };
   return null;
 }
 function scan(html, pageUrl) {
