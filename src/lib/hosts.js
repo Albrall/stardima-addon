@@ -8,6 +8,48 @@ const { fetchAllowed, readResponseText } = require('./safe-fetch');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
+function isLulustreamHost(value) {
+  try {
+    const host = new URL(String(value)).hostname.toLowerCase();
+    return host === 'lulustream.com' || host.endsWith('.lulustream.com')
+      || host === 'luplaylu.com' || host.endsWith('.luplaylu.com');
+  } catch (e) { return false; }
+}
+function canonicalOrigin(value) {
+  try {
+    const url = new URL(String(value));
+    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    return isLulustreamHost(url.href) ? 'https://lulustream.com' : url.origin;
+  } catch (e) { return null; }
+}
+function canonicalReferer(value) {
+  const origin = canonicalOrigin(value);
+  return origin ? origin + '/' : null;
+}
+function normalizeLulustreamPlayerUrl(value) {
+  try {
+    const url = new URL(String(value));
+    if (url.hostname.toLowerCase() === 'lulustream.com' || url.hostname.toLowerCase() === 'www.lulustream.com') {
+      // The current player page is served by this alias; resolving the canonical
+      // upload host from Workers can return no player HTML even though the alias works.
+      url.hostname = 'luplaylu.com';
+    }
+    return url.href;
+  } catch (e) { return value; }
+}
+// The media CDNs for Lulustream require both Referer and Origin. The redirect
+// host (luplaylu.com) is an alias; use the service's canonical origin so the
+// signed HLS playlist and every segment see the same browser-style headers.
+function mediaRequestHeaders(referer, headers = {}) {
+  const out = { ...headers };
+  const normalized = canonicalReferer(referer);
+  if (normalized) {
+    out.Referer = normalized;
+    out.Origin = new URL(normalized).origin;
+  }
+  return out;
+}
+
 function normalizeUrl(u) {
   if (!u) return null;
   u = u.trim().replace(/\\\//g, '/'); // unescape \/
@@ -69,13 +111,14 @@ async function submitForm(pageUrl, html, ms = 15000) {
   const body = Object.entries(f.fields)
     .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
   try {
+    const pageHeaders = {
+      'User-Agent': UA, 'Referer': pageUrl, 'Accept': '*/*',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    };
+    const origin = canonicalOrigin(pageUrl);
+    if (origin) pageHeaders.Origin = origin;
     const fetched = await fetchAllowed(action, {
-      method: 'POST',
-      headers: {
-        'User-Agent': UA, 'Referer': pageUrl, 'Accept': '*/*',
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body,
+      method: 'POST', headers: pageHeaders, body,
     }, ms);
     if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
     return {
@@ -93,7 +136,7 @@ function pick(cand, referer) {
 function scan(html, pageUrl) {
   const blob = unpackAll(html) + '\n' + html;
   const cand = extractCandidates(blob);
-  let hit = pick(cand, new URL(pageUrl).origin + '/');
+  let hit = pick(cand, canonicalReferer(pageUrl) || new URL(pageUrl).origin + '/');
   if (hit) return hit;
   const inner = blob.match(/https?:\/\/[^"'\s\\<>]+?\/embed[^"'\s\\<>]*/i);
   return inner ? { inner: inner[0], html, pageUrl } : null;
@@ -121,8 +164,15 @@ function unwrapEmbed(u) {
 async function resolveHost(embedUrl, depth = 0) {
   if (!embedUrl || depth > 2) return null;
   const inner = depth === 0 ? unwrapEmbed(embedUrl) : embedUrl;
-  const r = await resolveHostInner(inner, depth);
+  const playerUrl = normalizeLulustreamPlayerUrl(inner);
+  const r = await resolveHostInner(playerUrl, depth);
   if (r) return r;
+  // Some mirrors still serve the original hostname; use it only after trying the
+  // player alias, then fall back to the outer wrapper as before.
+  if (playerUrl !== inner) {
+    const original = await resolveHostInner(inner, depth);
+    if (original) return original;
+  }
   // a wrapper that gave us a dead inner link may still work the long way round
   return inner !== embedUrl ? resolveHostInner(embedUrl, depth) : null;
 }
@@ -131,9 +181,15 @@ async function resolveHostInner(embedUrl, depth) {
   if (!embedUrl || depth > 2) return null;
   let html, effective = embedUrl;
   try {
-    const fetched = await fetchAllowed(embedUrl, {
-      headers: { 'User-Agent': UA, 'Referer': 'https://v2.hyperwatching.com/', 'Accept-Language': 'en-US,en;q=0.9' },
-    }, 12000);
+    // Fetch each provider's player as a same-origin embed. Some (notably
+    // Uqload and Lulustream) return a different media asset when Referer/Origin
+    // are missing or belong to the aggregator rather than the player host.
+    const pageHeaders = mediaRequestHeaders(embedUrl, {
+      'User-Agent': UA,
+      'Accept-Language': 'en-US,en;q=0.9',
+      Accept: 'text/html,application/xhtml+xml',
+    });
+    const fetched = await fetchAllowed(embedUrl, { headers: pageHeaders }, 12000);
     if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
     html = await readResponseText(fetched.response, { maxBytes: 2 * 1024 * 1024, deadline: fetched.deadline });
     effective = fetched.url;
@@ -163,4 +219,8 @@ async function resolveHostInner(embedUrl, depth) {
   return null;
 }
 
-module.exports = { resolveHost, unwrapEmbed, extractCandidates, normalizeUrl, UA };
+module.exports = {
+  resolveHost, unwrapEmbed, extractCandidates, normalizeUrl, UA,
+  isLulustreamHost, canonicalOrigin, canonicalReferer, mediaRequestHeaders,
+  normalizeLulustreamPlayerUrl,
+};

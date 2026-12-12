@@ -7,21 +7,19 @@ const {
   searchCatalog, compactPoster, decodePoster, byTitleAr, normTitle,
 } = require('./lib/stardima');
 const { getServers, getMovieServers, orderServers, serverHealth, serverResolved } = require('./lib/resolver');
-const { resolveHost, unwrapEmbed, UA } = require('./lib/hosts');
+const { resolveHost, unwrapEmbed, UA, mediaRequestHeaders } = require('./lib/hosts');
 const {
   isPermittedHost, isAllowedProxyUrl, fetchAllowed, readResponseText, readResponseJson,
 } = require('./lib/safe-fetch');
 const { withTimeout, mapLimit, LruCache } = require('./lib/async-tools');
 
 const NAME = 'كرتون زمان';
-// Measured again after the move off Cloudflare (2026-10-12), on Deno Deploy:
-//   Mixdrop  ✓ mp4, answers from this host
-//   Uqload   ✓ HLS — reachable only after unwrapping the strema.top wrapper
-//   Streamhg ✗ player is an obfuscated bootstrap; every guessed API path is 522/404
-//   Savefiles ✗ "file is no longer available" for every sample
-//   Lulustream ✗ the CDN behind it (tnmr.org) 403s the segments
-// Anything still listed here gets a warning label instead of being hidden.
-const DEAD_FROM_EDGE = /lulustream|savefiles|hgcloud|streamhg/i;
+// Historical probes after the move off Cloudflare (2026-10-12), on Deno Deploy:
+//   Mixdrop  ✓ MP4 on one sample; Uqload ✓ HLS after unwrapping its wrapper
+//   Streamhg/Savefiles failed on the tested samples (not a host-wide verdict)
+// Lulustream's old 403 was measured without the Origin header its CDN expects;
+// do not keep that stale result as a host-level dead label.
+const DEAD_FROM_EDGE = /savefiles|hgcloud|streamhg/i;
 const VERSION = '3.11.0';
 const ID = 'community.stardima';
 const CHUNK_SIZE = 450; // items per chunked catalog
@@ -749,11 +747,16 @@ function jcStreams(fresh, origin, label, group) {
   ];
 }
 
-// ---- direct-copy fallback -------------------------------------------------
-// Some hosts block the cloud (and block players that do not look like Chrome).
-// dima.json holds a third source whose files are plain MP4s with CORS "*", so the
-// device fetches them itself — nothing of ours sits in the media path. It is a
-// lifeboat: only offered when the embedded hosts cannot be played.
+// ---- qualified Dima direct source ----------------------------------------
+// The embedded audit admits exact normalized-title mappings only. At runtime we
+// also require the same part and episode coordinate to exist in Dima's index.
+// This priority does not certify matching dubs/edits or live media availability.
+function dimaCoordinate(value) {
+  const numeric = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+  return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : null;
+}
 function dimaEpisode(slug, season, episode) {
   const D = INDEX.dima;
   if (!D || !D.series || !D.playbackMap) return null;
@@ -761,25 +764,25 @@ function dimaEpisode(slug, season, episode) {
   if (i == null) return null;
   const s = D.series[i];
   if (!s || !s.parts) return null;
-  const want = parseInt(episode, 10);
-  if (!want || want < 1) return null;
-  // Never flatten across parts: a missing season must not play another season.
-  const sea = Number(season);
-  if (!Number.isInteger(sea) || sea < 1 || !Number.isInteger(Number(episode))) return null;
-  const part = s.parts.find((p) => p.p === sea && p.e.includes(want));
-  const hit = part ? { p: part, n: want } : null;
-  if (!hit) return null;
-  const file = (hit.p.x && hit.p.x[hit.n]) || `${hit.p.f}-${hit.n}.mp4`;
-  return `${hit.p.b}${file}`;
+  const sea = dimaCoordinate(season);
+  const want = dimaCoordinate(episode);
+  // Both source coordinates must be explicit; never default a missing season to part 1.
+  if (sea == null || want == null) return null;
+  const part = s.parts.find((p) => p.p === sea && Array.isArray(p.e) && p.e.includes(want));
+  if (!part) return null;
+  const file = (part.x && part.x[want]) || `${part.f}-${want}.mp4`;
+  return `${part.b}${file}`;
 }
 function dimaStreams(slug, season, episode) {
-  const u = dimaEpisode(slug, season, episode);
+  const sea = dimaCoordinate(season);
+  const ep = dimaCoordinate(episode);
+  const u = sea != null && ep != null ? dimaEpisode(slug, sea, ep) : null;
   if (!u) return [];
   return [{
-    name: 'ديما تون — احتياطي',
-    title: `الجزء ${season} الحلقة ${episode} — مصدر بديل مباشر`,
+    name: 'ديما تون · مباشر — أساسي مؤقتًا',
+    title: `الجزء ${sea} الحلقة ${ep} — رابط ديما تون`,
     url: u,
-    behaviorHints: { notWebReady: true, bingeGroup: 'dimatoon-backup|' + slug, filename: `dimatoon-${slug}-S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}.mp4` },
+    behaviorHints: { notWebReady: true, bingeGroup: 'dimatoon-primary|' + slug, filename: `dimatoon-${slug}-S${String(sea).padStart(2, '0')}E${String(ep).padStart(2, '0')}.mp4` },
   }];
 }
 
@@ -843,7 +846,7 @@ function dimaArtwork(s) {
 function dimaCard(s, origin) {
   return { id: dimaKey(s), type: 'series', name: dimaName(s),
     poster: dimaArtwork(s) || `${origin}/logo.png`, posterShape: 'poster',
-    description: 'مصدر بديل: ديما تون — روابط مباشرة من فهرس محفوظ، توفر الفيديو غير مضمون.' + (dimaName(s).includes('مجموعة الجزء') ? ' تسمية المجموعة من مجلد المصدر؛ ترقيم الحلقات الداخلي محفوظ كما هو.' : '') };
+    description: 'ديما تون — روابط مباشرة من فهرس محفوظ، توفر الفيديو غير مضمون.' + (dimaName(s).includes('مجموعة الجزء') ? ' تسمية المجموعة من مجلد المصدر؛ ترقيم الحلقات الداخلي محفوظ كما هو.' : '') };
 }
 function dimaIndependentStreams(s, season, episode) {
   // Exact part+episode only. Never silently substitute a different season.
@@ -1032,8 +1035,11 @@ async function buildManifest(url) {
   const mList = (((INDEX.movies || {}).items) || []).filter(it => !isAlias(it[0]));
   const sN = sList.length + jcStandalone('series').length + dimaUnifiedCards(url.origin).length;
   const mN = mList.length + jcStandalone('movies').length;
-  const catalogs = [...series, { id: 'dimatoon', type: 'series', name: '📺 ديما تون — مصدر بديل', extra: searchExtra }, ...movies]
-    .map((catalog) => ({
+  const catalogs = [
+    { id: 'dimatoon', type: 'series', name: '📺 ديما تون — المسلسلات (الأساسي مؤقتًا)', extra: searchExtra },
+    ...series,
+    ...movies,
+  ].map((catalog) => ({
       ...catalog,
       // Nuvio advances skip by the previous response length. Keep this in sync
       // with the endpoint's page size; Stremio safely ignores this extension.
@@ -1041,7 +1047,7 @@ async function buildManifest(url) {
     }));
   return {
     id: ID, version: VERSION, name: NAME,
-    description: 'فهرس محفوظ (الأعداد من آخر تحديث) — ' + sN + ' مسلسل و' + mN + ' فيلم، مرتبة أبجديًا مع الحلقات وبث مباشر',
+    description: 'كتالوج ديما تون أولًا مؤقتًا؛ كتالوجات ستارديما اختيارية — فهرس محفوظ: ' + sN + ' مسلسل و' + mN + ' فيلم.',
     logo: `${url.origin}/logo.png`,
     background: `${url.origin}/background.svg`,
     resources: ['catalog', 'meta', 'stream'], types: ['series', 'movie'],
@@ -1273,8 +1279,8 @@ const BACKGROUND_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192
 // Informational Stremio/Nuvio row, never a fake playable URL.
 const PLAYBACK_MESSAGES = {
   metadata_unavailable: 'تعذّر تحديد الحلقة من بيانات المصدر — جرّب لاحقًا أو افتح قائمة ديما تون المستقلة.',
-  source_unavailable: 'تعذّر جلب روابط التشغيل من المصدر — جرّب لاحقًا. لا يتوفر بديل مطابق لهذه الحلقة في الطلب الحالي.',
-  no_sources: 'لا توجد روابط تشغيل متاحة في الطلب الحالي، ولا نسخة احتياطية مطابقة لهذه الحلقة.',
+  source_unavailable: 'تعذّر جلب روابط التشغيل من المصدر — جرّب لاحقًا. لا يوجد رابط ديما تون مطابق لهذه الحلقة في الطلب الحالي.',
+  no_sources: 'لا توجد روابط تشغيل متاحة، ولا رابط ديما تون مطابق لهذا الجزء والحلقة.',
   secondary_unavailable: 'لم يوفّر المصدر البديل رابط تشغيل حاليًا — جرّب لاحقًا أو اختر مصدرًا آخر.',
 };
 function streamJson(body) {
@@ -1832,7 +1838,11 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       meta.videos = keys.map((k) => {
         const sN = Number(k.split(':')[0]) || 1; const eN = Number(k.split(':')[1]) || 1;
         const v = own.get(k);
-        if (v) return { ...v, id: /^(?:tt\d+|tmdb:\d+)$/.test(responseMetaId) ? `${responseMetaId}:${sN}:${eN}` : 'stardima:' + spine + ':' + epIdOf(v) };
+        if (v) {
+          const publicVideo = { ...v };
+          delete publicVideo.seasonExplicit;
+          return { ...publicVideo, id: /^(?:tt\d+|tmdb:\d+)$/.test(responseMetaId) ? `${responseMetaId}:${sN}:${eN}` : 'stardima:' + spine + ':' + epIdOf(v) };
+        }
         // episode exists only in another edition → play it from there
         const list = epMap[k] || [];
         const pick = list.find((x) => x[0] !== spine) || list[0];
@@ -2065,12 +2075,33 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       const copyKey = String(t.label || 'default').toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, '-').replace(/^-|-$/g, '') || 'default';
       const episodeFilename = (srv) => `stardima-${copyKey}-${sourceKey(srv.name)}-S${String(playbackSeason).padStart(2, '0')}E${String(playbackEpisode).padStart(2, '0')}.mp4`;
       const bingeGroup = (srv) => `stardima|${copyKey}|${sourceKey(srv.name)}`;
+      const isUqloadServer = (srv) => /uqload|strema\.top/i.test(
+        (srv.name || '') + ' ' + (srv.embedUrl || '') + ' ' + (unwrapEmbed(srv.embedUrl) || ''),
+      );
+      const isLulustreamServer = (srv) => /lulustream|luplaylu\.com/i.test(
+        (srv.name || '') + ' ' + (srv.embedUrl || '') + ' ' + (unwrapEmbed(srv.embedUrl) || ''),
+      );
+      const embedProxyPath = (srv) => isLulustreamServer(srv) ? '/proxy/embed.m3u8' : '/proxy/embed';
       for (const srv of (list || [])) {
-        // a host we just proved dead is not offered at all — tapping it only wastes your time
-        if (serverHealth(srv) === 'bad') { failed.push(srv); continue; }
-        // wrappers aside, judge the host that actually serves the file
+        // Wrappers aside, judge the host that actually serves the file.
         const realUrl = unwrapEmbed(srv.embedUrl);
-        const edgeDead = DEAD_FROM_EDGE.test((srv.name || '') + ' ' + (realUrl || ''));
+        const isUqload = isUqloadServer(srv);
+        const health = serverHealth(srv);
+        // This episode's tested Uqload response is a promo HLS asset, not verified
+        // episode media. Keep the official player as an external-only fallback; do not
+        // imply that a paid plan is compatible with this addon or Nuvio.
+        if (isUqload && health !== 'ok') {
+          if (health === 'bad') failed.push(srv);
+          const marks = qh ? ' · ' + arabicNum(qh) + 'p' : '';
+          rows.push({
+            name: srv.name + marks + ' · فتح خارجي',
+            title: (t.label ? t.label + ' · ' : '') + 'رابط Uqload غير متحقق كوسيط للحلقة داخل Nuvio؛ هذا يفتح مشغل المصدر فقط، وتوافق أي خطة مدفوعة غير مثبت',
+            externalUrl: realUrl || srv.embedUrl,
+          });
+          continue;
+        }
+        if (health === 'bad') { failed.push(srv); continue; }
+        const edgeDead = health !== 'ok' && DEAD_FROM_EDGE.test((srv.name || '') + ' ' + (realUrl || ''));
         const bits = [];
         if (t.label) bits.push(t.label);
         if (edgeDead) bits.push('قد لا يعمل');
@@ -2083,11 +2114,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         const baseName = srv.name + (marks.length ? ' · ' + marks.join(' · ') : '');
         const baseTitle = bits.length ? bits.join(' · ') : (srv.is_vip ? 'VIP' : srv.name);
         if (resolved && resolved.url) {
-          const requestHeaders = { 'User-Agent': UA };
-          if (resolved.referer) {
-            requestHeaders.Referer = resolved.referer;
-            try { requestHeaders.Origin = new URL(resolved.referer).origin; } catch (e) { /* optional */ }
-          }
+          const requestHeaders = mediaRequestHeaders(resolved.referer, { 'User-Agent': UA, Accept: '*/*' });
           rows.push({
             name: baseName + ' · مباشر',
             title: baseTitle + ' · تشغيل فوري بدون بروكسي',
@@ -2104,7 +2131,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         rows.push({
           name: baseName + ' · سحابي',
           title: baseTitle + ' · عبر السحابة (Cloudflare)',
-          url: `${origin}/proxy/embed?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
+          url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
           behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
         });
         shownHere++;
@@ -2113,40 +2140,54 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       // backoff and often gets through where the quick probe did not, so offer the best
       // of them anyway — clearly marked, never with a ✓ it did not earn.
       if (!shownHere && failed.length) {
-        const srv = failed[0];
-        const marks = qh && /uqload|strema\.top/i.test((srv.name || '') + ' ' + (srv.embedUrl || '')) ? ' · ' + arabicNum(qh) + 'p' : '';
-        rows.push({
-          name: srv.name + marks,
-          title: 'ما جاوب في الفحص السريع — قد يشتغل عند التشغيل',
-          url: `${origin}/proxy/embed?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
-          behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
-        });
+        // Uqload is represented by its official page above, not another gated HLS retry.
+        const srv = failed.find(candidate => !isUqloadServer(candidate));
+        if (srv) {
+          rows.push({
+            name: srv.name + (isLulustreamServer(srv) ? ' · سحابي' : ''),
+            title: 'ما جاوب في الفحص السريع — قد يشتغل عند التشغيل',
+            url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
+            behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
+          });
+        }
       }
       return rows;
     });
     for (const rows of targetRows) collected.push(...rows);
-    // Lifeboat: a plain MP4 the device can fetch itself, when this work has one.
-    let direct = [];
+    // Prefer Dima only when the audited title mapping and exact part/episode exist.
+    // Otherwise this stays empty and the usual Stardima/JCartoon order is unchanged.
+    let dimaPrimary = [];
     try {
       if (type === 'series') {
-        let epNo = null, season = 1;
         const mm = await seriesMeta(slug);
         const v = ((mm && mm.videos) || []).find((x) => String(x.episodeId || String(x.id).split(':').pop()) === String(useEpId));
-        if (v) { epNo = v.episode || null; season = v.season || 1; }
-        if (epNo != null) direct = dimaStreams(slug, season, epNo);
+        // Inferred listing-order seasons are for display only. Dima linking requires
+        // an explicit season label and both exact coordinates from the source metadata.
+        if (v && v.seasonExplicit === true && v.season != null && v.episode != null) {
+          dimaPrimary = dimaStreams(slug, v.season, v.episode);
+        }
       }
-    } catch (e) { /* no direct copy for this one */ }
+    } catch (e) { /* no eligible Dima source for this episode */ }
     await withTimeout(jcTask, Math.max(0, jcDeadline - Date.now()), undefined);
-    const directFast = collected.filter((s) => (s.name || '').includes('مباشر'));
-    const cloudFallback = collected.filter((s) => !(s.name || '').includes('مباشر'));
-    const finalStreams = [...directFast, ...cloudFallback, ...jcFirst, ...direct];
+    const isLuluStream = (s) => /lulustream|luplaylu/i.test(s.name || '');
+    const luluProxy = collected.filter((s) => isLuluStream(s) && (s.name || '').includes('سحابي') && s.url);
+    const luluDirect = collected.filter((s) => isLuluStream(s) && (s.name || '').includes('مباشر') && s.url);
+    const luluRows = new Set([...luluProxy, ...luluDirect]);
+    const directFast = collected.filter((s) => (s.name || '').includes('مباشر') && !luluRows.has(s));
+    const externalLinks = collected.filter((s) => !!s.externalUrl && !s.url);
+    const cloudFallback = collected.filter((s) => !(s.name || '').includes('مباشر') && !s.externalUrl && !luluRows.has(s));
+    // Dima is listed first only for an audited exact-title mapping with a matching
+    // source coordinate; keep all Stardima/JCartoon alternatives directly behind it.
+    // Lulustream's in-app HLS proxy stays ahead of its header-bearing direct URL.
+    const finalStreams = [...dimaPrimary, ...luluProxy, ...directFast, ...luluDirect, ...cloudFallback, ...jcFirst, ...externalLinks];
     if (!finalStreams.length) return playbackUnavailable(sourceUnavailable ? 'source_unavailable' : 'no_sources', url.origin);
     return streamJson({ streams: finalStreams });
   }
 
 
-  // /proxy/embed?u=<b64url embed> — resolve the host embed FRESH at playback time
-  if (path === '/proxy/embed') {
+  // Resolve the host embed fresh at playback time. The .m3u8 alias helps native
+  // players recognize Lulustream's HLS response before reading its MIME headers.
+  if (path === '/proxy/embed' || path === '/proxy/embed.m3u8') {
     const embedUrl = unb64url(url.searchParams.get('u') || '');
     if (!embedUrl) return textResponse('missing embed', 400);
     if (!isPermittedHost(embedUrl) || !isPermittedHost(unwrapEmbed(embedUrl))) return textResponse('forbidden embed domain', 403);
@@ -2162,7 +2203,9 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         if (!r || !r.url) { lastStatus = 404; continue; }
         if (!isAllowedProxyUrl(r.url)) return textResponse('forbidden resolved target', 403);
         if (r.type === 'hls') {
-          const fetched = await fetchAllowed(r.url, { headers: { 'User-Agent': UA, Referer: r.referer, Accept: '*/*' } }, 12000);
+          const fetched = await fetchAllowed(r.url, {
+            headers: mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' }),
+          }, 12000);
           if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
           if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
           const up = fetched.response;
@@ -2185,7 +2228,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
             },
           });
         }
-        const hdrs = { 'User-Agent': UA, Referer: r.referer, Accept: '*/*' };
+        const hdrs = mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' });
         const range = req.headers.get('range'); if (range) hdrs.Range = range;
         const fetched = await fetchAllowed(r.url, { headers: hdrs }, 20000);
         if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
@@ -2213,8 +2256,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     // Validate protocol, credentials, port, and host before contacting the upstream.
     if (!isAllowedProxyUrl(target)) return textResponse('forbidden target domain', 403);
     try {
-      const hdrs = { 'User-Agent': UA, Accept: '*/*' };
-      if (referer) hdrs.Referer = referer;
+      const hdrs = mediaRequestHeaders(referer, { 'User-Agent': UA, Accept: '*/*' });
       const range = req.headers.get('range'); if (range) hdrs.Range = range;
       // Segments are fetched hundreds of times per episode and the video CDNs drop the
       // odd request, which the player shows as a stall. Retry those, never a real 404.

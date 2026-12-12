@@ -77,6 +77,11 @@ test('Safe fetch revalidates every redirect and applies browser-style POST downg
   assert.equal(safeFetch.isAllowedProxyUrl('https://mixdrop.co:8443/file'), false);
   assert.equal(safeFetch.isAllowedProxyUrl('https://site.word.tn/video.mp4', ['site.word.tn']), true);
   assert.equal(safeFetch.isAllowedProxyUrl('https://not-site.word.tn/video.mp4', ['site.word.tn']), false);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://lulustream.com/e/qzo743fgg29c'), true);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://luplaylu.com/e/qzo743fgg29c'), true);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://iimag.top/embed2/?id=https%3A%2F%2Flulustream.com%2Fe%2Fqzo743fgg29c'), true);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://lulustream.com.attacker.example/e/qzo743fgg29c'), false);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://luplaylu.com.attacker.example/e/qzo743fgg29c'), false);
 
   const callerController = new AbortController();
   const aborted = safeFetch.fetchAllowed('https://mixdrop.co/slow', { signal: callerController.signal }, 1000,
@@ -104,6 +109,54 @@ test('Bounded response readers reject oversized and stalled upstream bodies', as
   assert.equal(cancelled, true, 'A timed-out upstream body must be cancelled');
 });
 
+test('Lulustream uses its luplaylu player alias and canonical CDN headers', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  const initial = 'https://lulustream.com/e/qzo743fgg29c';
+  const final = 'https://luplaylu.com/e/qzo743fgg29c';
+  const media = 'https://ab12.tnmr.org/stream/master.m3u8';
+  try {
+    globalThis.fetch = async (input, options) => {
+      const url = String(input);
+      calls.push({ url, redirect: options.redirect, headers: options.headers });
+      if (url === final) return new Response(`<script>file="${media}"</script>`);
+      throw new Error('Unexpected fetch ' + url);
+    };
+    const resolved = await hosts.resolveHost(initial);
+    assert.equal(resolved.url, media);
+    assert.equal(resolved.type, 'hls');
+    assert.equal(resolved.referer, 'https://lulustream.com/');
+    assert.deepEqual(calls.map(call => call.url), [final], 'Use the player alias directly instead of failing on the canonical upload hostname');
+    assert.ok(calls.every(call => call.redirect === 'manual'));
+    assert.equal(hosts.normalizeLulustreamPlayerUrl(initial), final);
+    assert.ok(calls.every(call => call.headers.get('referer') === 'https://lulustream.com/'));
+    assert.ok(calls.every(call => call.headers.get('origin') === 'https://lulustream.com'));
+    assert.equal(hosts.canonicalReferer(final), 'https://lulustream.com/');
+    assert.deepEqual(hosts.mediaRequestHeaders('https://luplaylu.com/e/file', { Accept: '*/*' }), {
+      Accept: '*/*', Referer: 'https://lulustream.com/', Origin: 'https://lulustream.com',
+    });
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Uqload embed requests use the provider Referer and Origin, not Hyperwatching', async () => {
+  const originalFetch = globalThis.fetch;
+  const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';
+  const promo = 'https://strm1.uqload.vc/taunt/promo/master.m3u8';
+  let request;
+  try {
+    globalThis.fetch = async (input, options) => {
+      request = { url: String(input), headers: options.headers };
+      return new Response(`<script>file="${promo}"</script>`);
+    };
+    const resolved = await hosts.resolveHost(embed);
+    assert.equal(resolved.url, promo);
+    assert.equal(resolved.referer, 'https://uqload.vc/');
+    assert.equal(request.url, embed);
+    assert.equal(request.headers.get('referer'), 'https://uqload.vc/');
+    assert.equal(request.headers.get('origin'), 'https://uqload.vc');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('Embed-page resolution accepts allowlisted redirects and blocks redirects to arbitrary hosts', async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
@@ -112,7 +165,7 @@ test('Embed-page resolution accepts allowlisted redirects and blocks redirects t
   try {
     globalThis.fetch = async (input, options) => {
       const url = String(input);
-      calls.push({ url, redirect: options.redirect });
+      calls.push({ url, redirect: options.redirect, headers: options.headers });
       if (url === initial) return new Response(null, { status: 302, headers: { location: final } });
       if (url === final) return new Response('<script>file="https://cdn.stardima.com/video.mp4"</script>');
       throw new Error('Unexpected fetch ' + url);
@@ -121,6 +174,8 @@ test('Embed-page resolution accepts allowlisted redirects and blocks redirects t
     assert.equal(resolved.url, 'https://cdn.stardima.com/video.mp4');
     assert.deepEqual(calls.map(call => call.url), [initial, final]);
     assert.ok(calls.every(call => call.redirect === 'manual'));
+    assert.ok(calls.every(call => call.headers.get('referer') === 'https://mixdrop.co/'));
+    assert.ok(calls.every(call => call.headers.get('origin') === 'https://mixdrop.co'));
 
     calls.length = 0;
     globalThis.fetch = async (input, options) => {
@@ -365,6 +420,40 @@ test('Strict series metadata rejects a failed season request while normal metada
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('Inferred season order stays display-only while explicit Arabic season digits remain usable', async () => {
+  const originalFetch = globalThis.fetch;
+  let seasonLabel = 'موسم غير مرقم';
+  globalThis.fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname === '/tvshow/season-check') {
+      return new Response('<meta property="og:title" content="Season check"><a href="/tvshow/season-check/play/123">play</a>', {
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url.pathname === '/tvshow/season-check/play/123') {
+      return new Response(`<div data-season-id="9" data-season-number="${seasonLabel}"></div>`, {
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url.pathname === '/series/season/9') {
+      return new Response(JSON.stringify({ episodes: [{ id: '456', title: 'الحلقة الأولى', episode_number: 1 }] }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    throw new Error('Unexpected mocked URL ' + url.pathname);
+  };
+  try {
+    const inferred = await stardima.getSeriesMeta('season-check');
+    assert.equal(inferred.videos[0].season, 1, 'Keep the old listing-order number for display compatibility');
+    assert.equal(inferred.videos[0].seasonExplicit, false, 'Do not treat inferred listing order as source evidence');
+
+    seasonLabel = 'الموسم ٢';
+    const explicit = await stardima.getSeriesMeta('season-check');
+    assert.equal(explicit.videos[0].season, 2);
+    assert.equal(explicit.videos[0].seasonExplicit, true, 'Normalize explicit Arabic-Indic digits before linking');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('Arabic Collation Sorting (byTitleAr - Arabic before English/Numbers)', () => {
   const titles = ['CatDog', 'سبيستون', '101 مئة مرقش', 'أبطال', 'بائع الحليب', 'Ben 10', 'توم وجيري'];
   titles.sort(stardima.byTitleAr);
@@ -421,11 +510,13 @@ test('Worker Bundle Integration Check', async () => {
   assert.match(manifest.logo, /logo\.png$/);
   assert.match(manifest.background, /background\.svg/);
   const catalogIds = manifest.catalogs.map(c => c.id);
+  assert.ok(catalogIds.includes('dimatoon'));
   assert.ok(catalogIds.includes('stardima-new'));
   assert.ok(catalogIds.includes('stardima-spacetoon'));
   assert.ok(catalogIds.includes('stardima-classic'));
-  assert.equal(manifest.catalogs[0].id, 'stardima-new');
-  assert.match(manifest.catalogs[0].name, /أحدث المسلسلات/);
+  assert.equal(manifest.catalogs[0].id, 'dimatoon', 'Dima is the first/default series catalog');
+  assert.match(manifest.catalogs[0].name, /ديما تون.*الأساسي مؤقتًا/);
+  assert.ok(catalogIds.indexOf('stardima') > catalogIds.indexOf('dimatoon'), 'Stardima catalog remains available after Dima');
 
   // Test /logo.svg endpoint
   const logoReq = new Request('http://localhost:7000/logo.svg');
@@ -714,6 +805,7 @@ test('Nuvio paging follows skip/pageSize and never depends on User-Agent', async
       'Standalone Dima pages must not overlap');
 
     const chunkManifest = await (await worker.fetch(new Request('https://addon.example/manifest.json?mode=chunked', { headers: nuvioHeaders }), {}, ctx)).json();
+    assert.equal(chunkManifest.catalogs[0].id, 'dimatoon', 'Dima stays the first catalog in chunked mode');
     const chunkIds = chunkManifest.catalogs.map(c => c.id).filter(id => /^stardima-s\d+$/.test(id));
     assert.ok(chunkIds.length > 1);
     for (const catalog of chunkManifest.catalogs.filter(c => /^stardima-[sm]\d+$/.test(c.id))) {
@@ -828,11 +920,11 @@ test('Dima standalone shelf works with all upstream requests offline', async () 
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('Dima backup requires exact mapped season and episode', async () => {
+test('Dima-first playback requires an eligible mapping and exact part/episode', async () => {
   const fs = await import('node:fs');
   const vm = await import('node:vm');
   const source = fs.readFileSync(path.join(__dirname, '../src/worker-router.js'), 'utf8');
-  const start = source.indexOf('function dimaEpisode(');
+  const start = source.indexOf('function dimaCoordinate(');
   const end = source.indexOf('// Independent Dima shelf:', start);
   const context = vm.createContext({ INDEX: { dima: {
     map: { mapped: 0 }, playbackMap: { mapped: 0 }, series: [{ parts: [
@@ -845,12 +937,14 @@ test('Dima backup requires exact mapped season and episode', async () => {
   assert.equal(context.dimaEpisode('mapped', 2, 1), 'https://media.example/two/special.mp4');
   for (const [slug, season, episode] of [
     ['unknown', 1, 1], ['mapped', 3, 1], ['mapped', 1, 2], ['mapped', 1, '1junk'],
+    ['mapped', null, 1], ['mapped', undefined, 1], ['mapped', '1e0', 1],
   ]) assert.equal(context.dimaEpisode(slug, season, episode), null);
+  assert.equal(context.dimaStreams('mapped', null, 1).length, 0, 'A missing source season cannot default to Dima part 1');
   const stream = context.dimaStreams('mapped', 2, 1)[0];
-  assert.equal(stream.name, 'ديما تون — احتياطي');
+  assert.equal(stream.name, 'ديما تون · مباشر — أساسي مؤقتًا');
   assert.ok(!stream.name.includes('✓'));
-  assert.ok(source.includes('const finalStreams = [...directFast, ...cloudFallback, ...jcFirst, ...direct];'),
-    'Primary sources must precede Dima backup');
+  assert.ok(source.includes('const finalStreams = [...dimaPrimary, ...luluProxy, ...directFast, ...luluDirect, ...cloudFallback, ...jcFirst, ...externalLinks];'),
+    'Dima must lead only the eligible mapped episode; Stardima/JCartoon alternatives follow and external-only pages stay last');
 });
 
 test('Media probe rejects error pages and verifies HLS media bytes', async () => {
@@ -899,6 +993,7 @@ test('Server verification cache is episode-specific and expires', async () => {
       if (name === './stardima') return {};
       if (name === './hosts') return {
         UA: 'test', unwrapEmbed: u => u, resolveHost: async url => ({ url: url + '/media', type: 'mp4' }),
+        mediaRequestHeaders: hosts.mediaRequestHeaders,
       };
       if (name === './media-probe') return { probeMedia: async () => true };
       if (name === './safe-fetch') return safeFetch;
@@ -964,7 +1059,76 @@ test('Unavailable playback returns an honest informational row, not a video', as
   } finally { globalThis.fetch = original; }
 });
 
-test('Dima presentation fixes names without changing episode identity or backup eligibility', async () => {
+test('TMDB collisions route to the playable Stardima record and keep TMDB episode IDs', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const originalFetch = globalThis.fetch;
+  const sourceBase = 'https://stardima-s7.stardima.com.im';
+  const sourceSlug = '69c55b0a05de4';
+  const calls = [];
+  globalThis.fetch = async input => {
+    const url = String(input);
+    calls.push(url);
+    const parsed = new URL(url);
+    if (parsed.origin === sourceBase) {
+      if (parsed.pathname === `/tvshow/${sourceSlug}`) {
+        return new Response(`<meta property="og:title" content="المقاتل النبيل"><a href="/tvshow/${sourceSlug}/play/100">play</a>`);
+      }
+      if (parsed.pathname === `/tvshow/${sourceSlug}/play/100`) {
+        return new Response('<div data-season-id="200" data-season-number="1"></div>');
+      }
+      if (parsed.pathname === '/series/season/200') {
+        return new Response(JSON.stringify({ episodes: [{ id: 123, episode_number: 1, title: 'الحلقة الأولى' }] }), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (parsed.pathname === '/series/episode/123') {
+        return new Response(JSON.stringify({ episode: { watch_url: 'https://v2.hyperwatching.com/watch/tmdb-regression', can_watch: true } }), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (parsed.pathname === '/mosalsalat' || parsed.pathname === '/aflam') {
+        return new Response(JSON.stringify({ videos: [], pagination: { last_page: 1 } }), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+    }
+    if (url === 'https://v2.hyperwatching.com/watch/tmdb-regression') {
+      const page = JSON.stringify({ props: { video: { hashid: 'tmdb-hash', servers: [{ id: 'one', name: 'Uqload' }] } } }).replaceAll('"', '&quot;');
+      return new Response(`<div data-page="${page}"></div>`);
+    }
+    if (url === 'https://v2.hyperwatching.com/embed/tmdb-hash/server/one/url') {
+      return new Response(JSON.stringify({ watch_url: 'https://uqload.io/embed-tmdb-regression.html' }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url === 'https://uqload.io/embed-tmdb-regression.html') {
+      return new Response('var video_url="https://cdn.stardima.com/tmdb-regression.mp4";');
+    }
+    if (url === 'https://cdn.stardima.com/tmdb-regression.mp4') {
+      return new Response(new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0, 105, 115, 111, 109]), {
+        status: 206,
+        headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-19/1000' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const request = path => worker.fetch(new Request('https://addon.example' + path), {}, { waitUntil() {} });
+  try {
+    const metaResponse = await request('/meta/series/tmdb%3A20351.json');
+    assert.equal(metaResponse.status, 200);
+    const { meta } = await metaResponse.json();
+    assert.equal(meta.id, 'tmdb:20351', 'The public metadata identity remains TMDB');
+    assert.equal(meta.videos[0]?.id, 'tmdb:20351:1:1', 'Episode IDs stay in the same TMDB identity space');
+
+    const streamResponse = await request(`/stream/series/${encodeURIComponent(meta.videos[0].id)}.json`);
+    assert.equal(streamResponse.status, 200);
+    const { streams } = await streamResponse.json();
+    assert.ok(calls.includes(`${sourceBase}/tvshow/${sourceSlug}`), 'TMDB 20351 must resolve through its Stardima catalog key');
+    assert.ok(streams.some(stream => stream.url === 'https://cdn.stardima.com/tmdb-regression.mp4'));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Dima presentation fixes names without changing episode identity or playback eligibility', async () => {
   const { default: worker } = await import('../worker-addon.js');
   const dima = require('../src/dima.json');
   const { auditDima } = require('../src/lib/dima-audit.js');
@@ -1058,7 +1222,7 @@ test('Unified catalog/search includes native Dima and keeps stable legacy routes
     assert.deepEqual((await get('/stream/series/' + id + ':1:99999.json')).streams, []);
     for (const i of new Set(Object.values(audit.playbackMap))) {
       const key = 'dimatoon-' + legacy.series[i].parts[0].f;
-      assert.ok(!metas.some(m => m.id === key), 'Existing mapped backup must not duplicate its primary card');
+      assert.ok(!metas.some(m => m.id === key), 'Mapped Dima aliases stay deduplicated from the unified catalog card');
       assert.ok((await get('/meta/series/' + key + '.json')).meta.videos.length, 'Old ID stays available');
     }
     for (const w of library.works.filter(w => w.legacy)) {

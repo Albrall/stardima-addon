@@ -3,16 +3,19 @@
 // Checks bytes/Range and next-episode hints, NOT decoded playback or dub identity.
 import { createRequire } from 'node:module';
 import { writeFileSync } from 'node:fs';
+import { createDecipheriv } from 'node:crypto';
 const require = createRequire(import.meta.url);
 const { probeMedia } = require('../src/lib/media-probe.js');
+const { ALLOWED_TARGET_DOMAINS } = require('../src/lib/safe-fetch.js');
+const { UA, mediaRequestHeaders } = require('../src/lib/hosts.js');
 const base = (process.env.ADDON_URL || '').replace(/\/$/, '');
 if (!/^https?:\/\//.test(base)) throw new Error('Set ADDON_URL to the instance being validated');
-// Direct Dima backups use this CDN rather than the Worker proxy's allowlist.
+// Dima direct-media URLs use this CDN rather than the Worker proxy's allowlist.
 // Keep it explicit so the smoke probe can test those URLs without widening the addon proxy.
-const allowedHosts = [new URL(base).hostname, 'site.word.tn'];
-const report = { checkedAt: new Date().toISOString(), addon: base, samples: [], limitations: [
-  'Media bytes and byte seeking only; no decoder/device playback test.',
-  'Does not verify dub, edition, or full episode content.',
+const allowedHosts = [...new Set([new URL(base).hostname, ...ALLOWED_TARGET_DOMAINS, 'site.word.tn'])];
+const report = { checkedAt: new Date().toISOString(), addon: base, samples: [], targetEpisode: null, limitations: [
+  'Media bytes and byte seeking only; no Nuvio device/decoder playback test.',
+  'The target series/season/episode metadata is checked, but media bytes do not prove the underlying video or dub matches that metadata.',
 ] };
 const get = async path => {
   const start = performance.now();
@@ -20,6 +23,283 @@ const get = async path => {
   if (!r.ok) throw new Error('addon HTTP ' + r.status);
   return { data: await r.json(), ms: Math.round(performance.now() - start) };
 };
+async function readWithLimit(response, limit) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Empty response body');
+  const parts = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) { await reader.cancel(); throw new Error('Response exceeded smoke-test limit'); }
+    parts.push(value);
+  }
+  const result = new Uint8Array(size);
+  let offset = 0;
+  for (const part of parts) { result.set(part, offset); offset += part.byteLength; }
+  return result;
+}
+
+function parseAttributes(tag) {
+  const result = {};
+  const payload = tag.slice(tag.indexOf(':') + 1);
+  for (const match of payload.matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/gi)) {
+    result[match[1].toUpperCase()] = match[2].replace(/^"|"$/g, '');
+  }
+  return result;
+}
+
+function parsePlaylist(text) {
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (lines[0] !== '#EXTM3U') throw new Error('Invalid HLS manifest signature');
+  const variants = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith('#EXT-X-STREAM-INF:')) continue;
+    const uri = lines.slice(i + 1).find(line => !line.startsWith('#'));
+    if (!uri) continue;
+    const attrs = parseAttributes(lines[i]);
+    variants.push({ uri, bandwidth: Number(attrs.BANDWIDTH) || 0 });
+  }
+  if (variants.length) return { kind: 'master', variants };
+
+  const segments = lines.filter(line => !line.startsWith('#'));
+  const duration = lines.reduce((sum, line) => {
+    const match = line.match(/^#EXTINF:([0-9.]+)/);
+    return sum + (match ? Number(match[1]) : 0);
+  }, 0);
+  if (!segments.length || duration < 1200 || duration > 1500) {
+    throw new Error(`Playlist is not the expected full 22-minute episode (${Math.round(duration)}s, ${segments.length} segments)`);
+  }
+
+  let currentKey = null;
+  let mapUri = null;
+  let byteRange = null;
+  for (const line of lines) {
+    if (line.startsWith('#EXT-X-KEY:')) currentKey = parseAttributes(line);
+    if (!mapUri && line.startsWith('#EXT-X-MAP:')) mapUri = parseAttributes(line).URI || null;
+    if (line.startsWith('#EXT-X-BYTERANGE:')) byteRange = line.slice(line.indexOf(':') + 1);
+    if (!line.startsWith('#')) break;
+  }
+  const mediaSequenceLine = lines.find(line => line.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
+  const mediaSequence = mediaSequenceLine ? Number(mediaSequenceLine.split(':')[1]) : 0;
+  const method = currentKey?.METHOD || 'NONE';
+  if (method !== 'NONE' && method !== 'AES-128') throw new Error(`Unsupported HLS encryption method: ${method}`);
+  if (method === 'AES-128' && !currentKey.URI) throw new Error('AES-128 playlist has no key URI');
+  return {
+    kind: 'media', duration, segments, firstSegment: segments[0],
+    keyUri: method === 'AES-128' ? currentKey.URI : null,
+    iv: method === 'AES-128' ? (currentKey.IV || null) : null,
+    mediaSequence: Number.isSafeInteger(mediaSequence) && mediaSequence >= 0 ? mediaSequence : 0,
+    mapUri, byteRange, endList: lines.includes('#EXT-X-ENDLIST'),
+  };
+}
+
+function sequenceIv(sequence) {
+  let value = BigInt(sequence);
+  const iv = Buffer.alloc(16);
+  for (let i = 15; i >= 0; i--) { iv[i] = Number(value & 255n); value >>= 8n; }
+  if (value) throw new Error('HLS media sequence does not fit AES IV');
+  return iv;
+}
+
+function parseIv(value, sequence) {
+  if (!value) return sequenceIv(sequence);
+  const hex = value.replace(/^0x/i, '');
+  if (!/^[0-9a-f]{1,32}$/i.test(hex)) throw new Error('Invalid HLS AES IV');
+  return Buffer.from(hex.padStart(32, '0'), 'hex');
+}
+
+function sniffMediaFormat(bytes) {
+  const data = Buffer.from(bytes);
+  for (let offset = 0; offset < Math.min(188, data.length - 376); offset++) {
+    if (data[offset] === 0x47 && data[offset + 188] === 0x47 && data[offset + 376] === 0x47) return 'mpeg-ts';
+  }
+  const boxes = new Set(['ftyp', 'styp', 'moof', 'mdat', 'sidx', 'moov']);
+  for (let offset = 4; offset + 4 <= Math.min(data.length, 512); offset++) {
+    if (boxes.has(data.toString('ascii', offset, offset + 4))) return 'iso-bmff';
+  }
+  return null;
+}
+
+function safeMediaUrl(value) {
+  const url = new URL(String(value || ''));
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port
+      || !allowedHosts.some(domain => url.hostname === domain || url.hostname.endsWith('.' + domain))) {
+    throw new Error('Media request target is outside the smoke-test host allowlist');
+  }
+  return url.href;
+}
+
+function sanitizeDiagnostic(value) {
+  return String(value || '')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[url]')
+    .replace(/\b(token|sig|signature|expires|key)=([A-Za-z0-9._~+\/=:-]+)/gi, '$1=[redacted]')
+    .replace(/\b[A-Za-z0-9_-]{48,}\b/g, '[redacted]')
+    .replace(/\s+/g, ' ').trim().slice(0, 180);
+}
+
+async function fetchBytes(url, headers, limit, timeoutMs, range) {
+  const target = safeMediaUrl(url);
+  const requestHeaders = { ...headers };
+  if (range) requestHeaders.Range = range;
+  const response = await fetch(target, { signal: AbortSignal.timeout(timeoutMs), headers: requestHeaders });
+  if (!response.ok) {
+    let detail = '';
+    try { detail = sanitizeDiagnostic(new TextDecoder().decode(await readWithLimit(response.clone(), 1024))); } catch {}
+    throw new Error(`Media request HTTP ${response.status}${detail ? ': ' + detail : ''}`);
+  }
+  return { response, bytes: await readWithLimit(response, limit) };
+}
+
+async function loadMediaPlaylist(url, headers) {
+  let current = url;
+  for (let depth = 0; depth < 4; depth++) {
+    const { response, bytes } = await fetchBytes(current, headers, 2 * 1024 * 1024, 25000);
+    const effectiveUrl = response.url || current;
+    const parsed = parsePlaylist(new TextDecoder().decode(bytes));
+    if (parsed.kind === 'master') {
+      const variant = parsed.variants.sort((a, b) => b.bandwidth - a.bandwidth)[0];
+      current = new URL(variant.uri, effectiveUrl).href;
+      continue;
+    }
+    return { playlist: parsed, url: effectiveUrl, status: response.status, contentType: response.headers.get('content-type') || '' };
+  }
+  throw new Error('Too many nested HLS variant playlists');
+}
+
+async function diagnoseDirectLulustream(source) {
+  try {
+    const playerUrl = 'https://luplaylu.com/e/qzo743fgg29c';
+    const { data } = await get('/resolve/' + encodeURIComponent(playerUrl));
+    source.directResolverType = data.type || null;
+    if (!data.url || data.type !== 'hls') throw new Error('Resolver did not return an HLS media URL');
+    const baseHeaders = mediaRequestHeaders(data.referer || 'https://lulustream.com/', {
+      'User-Agent': UA, Accept: '*/*',
+    });
+    const trials = [
+      { name: 'canonical-lulustream', headers: baseHeaders },
+      { name: 'luplaylu-origin', headers: { ...baseHeaders, Referer: 'https://luplaylu.com/', Origin: 'https://luplaylu.com' } },
+      { name: 'luplaylu-player-page', headers: { ...baseHeaders, Referer: playerUrl, Origin: 'https://luplaylu.com' } },
+      { name: 'no-origin-or-referer', headers: { 'User-Agent': UA, Accept: '*/*' } },
+    ];
+    source.directHeaderTrials = [];
+    for (const trial of trials) {
+      try {
+        const loaded = await loadMediaPlaylist(data.url, trial.headers);
+        source.directHeaderTrials.push({ name: trial.name, status: loaded.status, ok: true });
+        source.directHeaderVariant = trial.name;
+        source.directManifestContentType = loaded.contentType;
+        source.directDurationSeconds = Math.round(loaded.playlist.duration);
+        source.directSegmentCount = loaded.playlist.segments.length;
+        source.directManifestOk = true;
+        return;
+      } catch (error) {
+        source.directHeaderTrials.push({ name: trial.name, ok: false, error: error.message });
+      }
+    }
+  } catch (error) { source.directManifestError = error.message; }
+}
+
+async function checkTargetEpisode() {
+  const row = {
+    id: 'stardima:video-78:2268', expectedSeriesTitle: 'اسرار ليلى',
+    expectedSeason: 1, expectedEpisodeNumber: 1, expectedEpisode: 'اسرار ليلى - الحلقة 1',
+    expectedDurationSeconds: 1359, sources: [], ok: false,
+  };
+  report.targetEpisode = row;
+  try {
+    const metaResponse = await get('/meta/series/' + encodeURIComponent('stardima:video-78') + '.json');
+    const episode = (metaResponse.data.meta?.videos || []).find(video => video.id === row.id);
+    row.seriesTitle = metaResponse.data.meta?.name || null;
+    row.sourceEpisodeLabel = episode?.title || null;
+    row.metadataSeason = episode?.season ?? null;
+    row.metadataEpisodeNumber = episode?.episode ?? null;
+    row.metadataIdentityOk = !!episode
+      && row.seriesTitle === row.expectedSeriesTitle
+      && Number(episode.season) === row.expectedSeason
+      && Number(episode.episode) === row.expectedEpisodeNumber;
+    if (!episode) throw new Error('Target episode is missing from series metadata');
+    if (!row.metadataIdentityOk) throw new Error('Target metadata does not match the expected series, season and episode');
+
+    const { data: listing } = await get('/stream/series/' + encodeURIComponent(row.id) + '.json');
+    const streams = listing.streams || [];
+    row.streamRows = streams.length;
+    const candidates = streams.filter(item => /lulustream|luplaylu|uqload/i.test(item.name || ''))
+      .sort((a, b) => Number(/lulustream|luplaylu/i.test(b.name || '')) - Number(/lulustream|luplaylu/i.test(a.name || '')));
+    for (const stream of candidates) {
+      const provider = /lulustream|luplaylu/i.test(stream.name || '') ? 'Lulustream' : 'Uqload';
+      const source = { name: provider, hasUrl: !!stream.url, ok: false };
+      row.sources.push(source);
+      if (provider === 'Lulustream' && !row.directLuluDiagnosed) {
+        row.directLuluDiagnosed = true;
+        await diagnoseDirectLulustream(source);
+      }
+      try {
+        if (!stream.url) throw new Error('Provider row has no in-app media URL');
+        const headers = stream.behaviorHints?.proxyHeaders?.request || {};
+        const loaded = await loadMediaPlaylist(stream.url, headers);
+        const playlist = loaded.playlist;
+        source.playlistStatus = loaded.status;
+        source.playlistContentType = loaded.contentType;
+        source.durationSeconds = Math.round(playlist.duration);
+        source.segmentCount = playlist.segments.length;
+        source.endList = playlist.endList;
+        source.encrypted = !!playlist.keyUri;
+        if (playlist.duration < 1200 || playlist.duration > 1500) throw new Error('Episode playlist duration is outside the expected 20–25 minute range');
+
+        if (playlist.mapUri) {
+          const { response, bytes } = await fetchBytes(new URL(playlist.mapUri, loaded.url).href, headers, 2 * 1024 * 1024, 15000);
+          source.initStatus = response.status;
+          if (sniffMediaFormat(bytes) !== 'iso-bmff') throw new Error('HLS initialization map has no recognized ISO-BMFF boxes');
+          source.initBytes = bytes.byteLength;
+        }
+
+        let key = null;
+        if (playlist.keyUri) {
+          const keyResult = await fetchBytes(new URL(playlist.keyUri, loaded.url).href, headers, 1024, 15000);
+          source.keyStatus = keyResult.response.status;
+          if (keyResult.bytes.byteLength !== 16) throw new Error(`Invalid HLS AES-128 key length: ${keyResult.bytes.byteLength}`);
+          key = keyResult.bytes;
+        }
+
+        let range = null;
+        let rangeOffset = 0;
+        if (playlist.byteRange) {
+          const match = playlist.byteRange.match(/^(\d+)(?:@(\d+))?$/);
+          if (!match) throw new Error('Invalid first HLS byte-range declaration');
+          const length = Number(match[1]);
+          rangeOffset = match[2] === undefined ? 0 : Number(match[2]);
+          if (!Number.isSafeInteger(length) || length < 188 || !Number.isSafeInteger(rangeOffset)) throw new Error('Invalid first HLS byte-range size');
+          if (key) throw new Error('Cannot independently decrypt an AES-encrypted byte-range segment');
+          range = `bytes=${rangeOffset}-${rangeOffset + length - 1}`;
+        }
+        const segmentResult = await fetchBytes(new URL(playlist.firstSegment, loaded.url).href, headers, 16 * 1024 * 1024, 25000, range);
+        source.segmentStatus = segmentResult.response.status;
+        source.segmentBytes = segmentResult.bytes.byteLength;
+        let mediaBytes = segmentResult.bytes;
+        if (key) {
+          if (mediaBytes.byteLength % 16 !== 0) throw new Error('AES-128 segment is not block-aligned');
+          try {
+            const decipher = createDecipheriv('aes-128-cbc', Buffer.from(key), parseIv(playlist.iv, playlist.mediaSequence));
+            mediaBytes = Buffer.concat([decipher.update(mediaBytes), decipher.final()]);
+          } catch (error) { throw new Error('First AES-128 segment decryption failed: ' + error.message); }
+          source.decryptsFirstSegment = true;
+          source.decryptedSegmentBytes = mediaBytes.byteLength;
+        }
+        source.mediaFormat = sniffMediaFormat(mediaBytes);
+        if (!source.mediaFormat) throw new Error('First segment did not contain recognizable MPEG-TS or ISO-BMFF media bytes');
+        source.ok = true;
+        break;
+      } catch (error) { source.error = error.message; }
+    }
+    row.lulustreamOk = row.sources.some(source => /lulustream|luplaylu/i.test(source.name || '') && source.ok);
+    row.ok = row.lulustreamOk;
+    if (!row.sources.length) row.error = 'No Lulustream or Uqload stream rows were returned';
+    else if (!row.lulustreamOk) row.error = 'No Lulustream URL returned a full-length manifest and recognizable media bytes';
+  } catch (error) { row.error = error.message; }
+  console.log(`::${row.ok ? 'notice' : 'error'} title=Target episode::${JSON.stringify(row)}`);
+}
 async function check(id, source) {
   const row = { id, source, ok: false };
   report.samples.push(row);
@@ -40,7 +320,13 @@ async function check(id, source) {
     const a = await get('/stream/series/' + encodeURIComponent(first.id) + '.json');
     const b = await get('/stream/series/' + encodeURIComponent(first.id) + '.json');
     row.coldStreamMs = a.ms; row.warmStreamMs = b.ms;
-    const streams = b.data.streams?.filter(s => s.url && (source !== 'primary' || !/ديما تون|jcartoon/i.test(s.name || ''))) || [];
+    const streamRows = b.data.streams || [];
+    if (source === 'dima-first') {
+      if (!/ديما تون/i.test(streamRows[0]?.name || '')) throw new Error('Eligible mapped episode did not list Dima first');
+      row.stardimaAlternativeAvailable = streamRows.some(s => s.url && !/ديما تون|jcartoon/i.test(s.name || ''));
+      if (!row.stardimaAlternativeAvailable) throw new Error('Mapped episode did not retain a Stardima alternative');
+    }
+    const streams = streamRows.filter(s => s.url && (source !== 'dima-first' || /ديما تون/i.test(s.name || '')));
     if (!streams.length) throw new Error('No playable stream rows');
     let tested = null;
     for (const s of streams.slice(0, 3)) {
@@ -49,13 +335,6 @@ async function check(id, source) {
     }
     if (!tested) throw new Error('No sampled stream returned recognized media bytes');
     row.mediaBytes = true; row.streamName = tested.name;
-    if (source === 'primary') {
-      const cloud = streams.find(s => s.url.startsWith(base + '/proxy/embed?'));
-      if (cloud) {
-        row.cloudMediaBytes = await probeMedia(cloud.url, { timeout: 15000, allowedHosts });
-        if (!row.cloudMediaBytes) throw new Error('Primary cloud alternative did not return media bytes');
-      }
-    }
     // Only progressive MP4 is required to support byte-range seeking here.
     if (/\.mp4(?:\?|$)/i.test(tested.url)) {
       const range = await fetch(tested.url, { signal: AbortSignal.timeout(10000), headers: {
@@ -79,13 +358,15 @@ async function check(id, source) {
 try {
   const { data: manifest } = await get('/manifest.json');
   if (!manifest.catalogs?.some(c => c.id === 'dimatoon')) throw new Error('Dima shelf missing');
+  await checkTargetEpisode();
   await check('dimatoon-digimon-adventure-part-1', 'dima');
   await check('dimatoon-football-heroes-part-1', 'dima');
   await check('dimanative-22', 'dima-native');
   await check('dimanative-196', 'dima-native');
-  await check('stardima:video-98', 'primary');
+  await check('stardima:video-98', 'dima-first');
 } catch (e) { report.error = e.message; }
-report.ok = !report.error && report.samples.length === 5 && report.samples.every(s => s.ok);
+report.ok = !report.error && report.samples.length === 5 && report.samples.every(s => s.ok)
+  && report.targetEpisode?.lulustreamOk === true;
 // Never save or log signed playback URLs or proxy headers.
 writeFileSync('playback-smoke-report.json', JSON.stringify(report, null, 2) + '\n');
 console.log(report.ok ? 'PASS: sampled media, seeking and next-episode hints' : 'FAIL: inspect playback-smoke-report.json');

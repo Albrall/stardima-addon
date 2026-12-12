@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const asyncTools = require('../src/lib/async-tools.js');
 const safeFetch = require('../src/lib/safe-fetch.js');
+const hosts = require('../src/lib/hosts.js');
 const stardima = require('../src/lib/stardima.js');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
@@ -16,7 +17,10 @@ function resolverFixture({ probe = async () => true, resolve = async url => ({ u
     module: { exports: {} }, Date, URL, AbortController, AbortSignal, setTimeout, clearTimeout, fetch,
     require(name) {
       if (name === './stardima') return { BASE: 'https://source.example' };
-      if (name === './hosts') return { UA: 'test', unwrapEmbed: u => u, resolveHost: resolve };
+      if (name === './hosts') return {
+        UA: 'test', unwrapEmbed: u => u, resolveHost: resolve,
+        mediaRequestHeaders: hosts.mediaRequestHeaders,
+      };
       if (name === './media-probe') return { probeMedia: probe };
       if (name === './safe-fetch') return {
         ...safeFetch,
@@ -64,6 +68,38 @@ test('All-slow hosts return at the configured budget, without claiming success',
   } finally { gate.resolve(); await Promise.all(jobs); }
 });
 
+test('Uqload promo HLS is rejected even when its bytes are technically valid', async () => {
+  let mediaProbes = 0;
+  const resolver = resolverFixture({
+    resolve: async () => ({ url: 'https://strm1.uqload.vc/taunt/promo/master.m3u8', type: 'hls' }),
+    probe: async () => { mediaProbes++; return true; },
+  });
+  const server = { name: 'Uqload', embedUrl: 'https://uqload.vc/embed-episode.html' };
+  const jobs = [];
+  await resolver.orderServers([server], { waitUntil: p => jobs.push(p) });
+  await Promise.all(jobs);
+  assert.equal(mediaProbes, 0, 'A promo playlist must be rejected before media verification');
+  assert.equal(resolver.serverHealth(server), 'bad');
+  assert.equal(resolver.serverResolved(server), null);
+});
+
+test('Lulustream media verification sends canonical Referer and Origin to the CDN', async () => {
+  let probed = null;
+  const resolver = resolverFixture({
+    resolve: async () => ({
+      url: 'https://ab12.tnmr.org/hls/master.m3u8', type: 'hls', referer: 'https://luplaylu.com/',
+    }),
+    probe: async (_url, options) => { probed = options.headers; return true; },
+  });
+  const server = { name: 'Lulustream', embedUrl: 'https://lulustream.com/e/qzo743fgg29c' };
+  const jobs = [];
+  await resolver.orderServers([server], { waitUntil: promise => jobs.push(promise) });
+  await Promise.all(jobs);
+  assert.equal(resolver.serverHealth(server), 'ok');
+  assert.equal(probed.Referer, 'https://lulustream.com/');
+  assert.equal(probed.Origin, 'https://lulustream.com');
+});
+
 test('Hyperwatching discovery is concurrent, stable and skips pending uploads', async () => {
   const gate = deferred(); let started = 0;
   const servers = Array.from({ length: 5 }, (_, id) => ({ id, name: 'server-' + id, status: id === 4 ? 'processing' : 'completed' }));
@@ -83,7 +119,9 @@ test('Hyperwatching discovery is concurrent, stable and skips pending uploads', 
   assert.deepEqual(Array.from(result.servers, s => s.name), ['server-0', 'server-1', 'server-2', 'server-3']);
 });
 
-function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false } = {}) {
+function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, serverName = 'test', serverHealthValue = 'ok',
+  dimaEligible = true, dimaEpisodes = [1, 2], omitSeason = false, seasonValue = 1,
+  seasonExplicit = true, omitEpisode = false } = {}) {
   let metaCalls = 0, serverCalls = 0, active = 0, peak = 0;
   const family = { sec: 'series', members: [{ slug: 'show', label: 'مدبلج' }, { slug: 'copy', label: 'نسخة أخرى' }] };
   const index = {
@@ -92,7 +130,8 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false } =
     families: { families: { show: family }, memberOf: { show: 'show', copy: 'show' }, epMap: { show: {
       '1:1': [['show', '101'], ['copy', '201']], '1:2': [['show', '102'], ['copy', '202']],
     } } },
-    dima: { series: [{ n: 'مسلسل الاختبار', parts: [{ p: 1, f: 'test', b: 'https://media.example/', e: [1, 2] }] }], map: { show: 0 }, playbackMap: { show: 0 } },
+    dima: { series: [{ n: 'مسلسل الاختبار', parts: [{ p: 1, f: 'test', b: 'https://media.example/', e: dimaEpisodes }] }],
+      map: { show: 0 }, playbackMap: dimaEligible ? { show: 0 } : {} },
   };
   if (noFamily) index.families = {};
   const context = vm.createContext({
@@ -108,7 +147,10 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false } =
         metaCalls++; await delay(5);
         if (emptyFirst && metaCalls === 1) return { name: 'مسلسل الاختبار', videos: [] };
         return { name: 'مسلسل الاختبار', type: 'series', videos: [1, 2].map(n => ({
-          id: 'series:' + slug + ':' + (100 + n), episodeId: String(100 + n), season: 1, episode: n,
+          id: 'series:' + slug + ':' + (100 + n), episodeId: String(100 + n),
+          ...(!omitSeason ? { season: seasonValue } : {}),
+          seasonExplicit,
+          ...(!omitEpisode ? { episode: n } : {}),
         })) };
       } };
       if (name === './lib/resolver') return {
@@ -118,12 +160,22 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false } =
           if (status === 'empty') return { servers: [] };
           if (status === 'blocked') return { blocked: true, reason: 'login_required' };
           if (status === 'pending') return { servers: [], pending: 1 };
-          return { servers: [{ name: 'test', embedUrl: 'https://host.example/' + ep }] };
+          const embedUrl = /uqload/i.test(serverName)
+            ? 'https://uqload.vc/embed-' + ep + '.html'
+            : 'https://host.example/' + ep;
+          return { servers: [{ name: serverName, embedUrl }] };
         },
-        orderServers: async list => list, serverHealth: () => 'ok',
-        serverResolved: srv => ({ url: srv.embedUrl + '.mp4' }),
+        orderServers: async list => list, serverHealth: () => serverHealthValue,
+        serverResolved: srv => serverHealthValue === 'ok' ? ({
+          url: /lulustream/i.test(srv.name || '')
+            ? 'https://ab12.tnmr.org/hls/master.m3u8' : srv.embedUrl + '.mp4',
+          ...( /lulustream/i.test(srv.name || '') ? { referer: 'https://luplaylu.com/' } : {}),
+        }) : null,
       };
-      if (name === './lib/hosts') return { UA: 'test', unwrapEmbed: url => url };
+      if (name === './lib/hosts') return {
+        UA: 'test', unwrapEmbed: url => url,
+        mediaRequestHeaders: hosts.mediaRequestHeaders,
+      };
       throw new Error(name);
     },
   });
@@ -138,17 +190,19 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false } =
   return { request, stats: () => ({ metaCalls, serverCalls, peak }) };
 }
 
-test('Full stream route parallelizes editions, preserves source priority and next-episode hints', async () => {
+test('Full stream route prefers eligible Dima then preserves Stardima alternatives and next-episode hints', async () => {
   const { request, stats } = routerFixture();
   // A /meta visit populates raw metadata without letting its rewritten public IDs corrupt playback.
-  await request('/meta/series/stardima:show.json');
+  const detail = await request('/meta/series/stardima:show.json');
+  assert.equal(detail.meta.videos[0].seasonExplicit, undefined, 'Internal season provenance is not exposed in public metadata');
   const one = await request('/stream/series/stardima:show:101.json');
   const two = await request('/stream/series/stardima:show:102.json');
   assert.equal(stats().metaCalls, 1, 'Reuse raw metadata from the detail screen and next episode');
   assert.equal(stats().peak, 2, 'Both editions should fetch concurrently');
-  assert.equal(one.streams.length, 5, 'Two primary direct/proxy pairs and one Dima backup');
-  assert.equal(one.streams.at(-1).name, 'ديما تون — احتياطي');
-  assert.ok(one.streams[0].url.startsWith('https://host.example/101'));
+  assert.equal(one.streams.length, 5, 'Two Stardima direct/proxy pairs and one eligible Dima stream');
+  assert.equal(one.streams[0].name, 'ديما تون · مباشر — أساسي مؤقتًا');
+  assert.equal(one.streams[0].url, 'https://media.example/test-1.mp4');
+  assert.ok(one.streams[1].url.startsWith('https://host.example/101'), 'Stardima remains as the next playable alternative');
   for (let i = 0; i < one.streams.length; i++) {
     assert.equal(one.streams[i].behaviorHints.bingeGroup, two.streams[i].behaviorHints.bingeGroup);
     assert.ok(one.streams[i].behaviorHints.filename.endsWith('S01E01.mp4'));
@@ -156,16 +210,86 @@ test('Full stream route parallelizes editions, preserves source priority and nex
   }
 });
 
-test('Source outage/empty responses keep a valid backup; login/pending notices remain honest', async () => {
+test('Dima is not promoted for excluded mappings or missing/mismatched exact part and episode coordinates', async () => {
+  for (const options of [
+    { dimaEligible: false },
+    { dimaEpisodes: [2] },
+    { omitSeason: true },
+    { seasonExplicit: false },
+    { seasonValue: 0 },
+    { seasonValue: '1e0' },
+    { seasonValue: 2 },
+    { omitEpisode: true },
+  ]) {
+    const { request } = routerFixture(options);
+    const result = await request('/stream/series/stardima:show:101.json');
+    assert.equal(result.streams.length, 4, JSON.stringify(options));
+    assert.ok(result.streams[0].url.startsWith('https://host.example/101'),
+      'Without an eligible mapping and both exact coordinates, the usual Stardima source stays first');
+    assert.ok(!result.streams.some(stream => stream.name === 'ديما تون · مباشر — أساسي مؤقتًا'), JSON.stringify(options));
+  }
+});
+
+test('Source outage/empty responses keep a valid Dima-first stream; login/pending notices remain honest', async () => {
   for (const status of ['offline', 'empty', 'blocked', 'pending']) {
     const { request } = routerFixture({ status });
     const result = await request('/stream/series/stardima:show:101.json');
-    assert.ok(result.streams.some(s => s.name === 'ديما تون — احتياطي'), status);
+    assert.ok(result.streams.some(s => s.name === 'ديما تون · مباشر — أساسي مؤقتًا'), status);
+    assert.equal(result.streams[0].name, 'ديما تون · مباشر — أساسي مؤقتًا', 'Eligible Dima stays first during Stardima outages');
     if (status === 'blocked' || status === 'pending') {
       const info = result.streams.find(s => s.externalUrl);
       assert.ok(info);
       assert.equal(info.url, undefined);
     }
+  }
+});
+
+test('Verified Lulustream media is emitted as an in-app URL, not flagged as dead or external', async () => {
+  const { request } = routerFixture({ serverName: 'Lulustream', serverHealthValue: 'ok' });
+  const result = await request('/stream/series/stardima:show:101.json');
+  const lulu = result.streams.filter(s => /lulustream/i.test(s.name || ''));
+  assert.equal(lulu.length, 4, 'Both editions expose verified direct and cloud in-app choices');
+  for (const stream of lulu) {
+    assert.ok(stream.url, 'Nuvio needs a media URL, not an external web page');
+    assert.equal(stream.externalUrl, undefined);
+    assert.ok(!stream.title.includes('قد لا يعمل'));
+  }
+  assert.ok(lulu[0].name.includes('سحابي'), 'IP-bound HLS should default to the in-app proxy URL');
+  assert.match(lulu[0].url, /^https:\/\/addon\.example\/proxy\/embed\.m3u8\?/);
+  const direct = lulu.find(stream => stream.name.includes('مباشر'));
+  assert.equal(direct.url, 'https://ab12.tnmr.org/hls/master.m3u8');
+  assert.equal(direct.behaviorHints.proxyHeaders.request.Referer, 'https://lulustream.com/');
+  assert.equal(direct.behaviorHints.proxyHeaders.request.Origin, 'https://lulustream.com');
+});
+
+test('Lulustream stays an in-app HLS URL when probing cannot verify encrypted media bytes', async () => {
+  const { request } = routerFixture({ serverName: 'Lulustream', serverHealthValue: 'bad' });
+  const result = await request('/stream/series/stardima:show:101.json');
+  const lulu = result.streams.filter(stream => /lulustream/i.test(stream.name || ''));
+  assert.ok(lulu.length > 0);
+  assert.ok(lulu[0].name.includes('سحابي'));
+  assert.match(lulu[0].url, /^https:\/\/addon\.example\/proxy\/embed\.m3u8\?/);
+  assert.equal(lulu[0].externalUrl, undefined);
+  assert.ok(!lulu[0].title.includes('dead') && !lulu[0].title.includes('قد لا يعمل'));
+});
+
+test('Unverified Uqload HLS offers its official player, not another direct-HLS proxy retry', async () => {
+  for (const serverHealthValue of ['bad', 'unknown']) {
+    const { request } = routerFixture({ serverName: 'Uqload', serverHealthValue });
+    const result = await request('/stream/series/stardima:show:101.json');
+    const uqload = result.streams.filter(s => /uqload/i.test(s.name || ''));
+    assert.equal(uqload.length, 2, 'Keep the official Uqload player link for both playable editions');
+    for (const stream of uqload) {
+      assert.equal(stream.url, undefined, 'Do not route unverified direct HLS through the addon proxy');
+      assert.match(stream.externalUrl, /^https:\/\/uqload\.vc\/embed-(101|201)\.html$/);
+      assert.match(stream.title, /غير متحقق/);
+      assert.match(stream.title, /توافق أي خطة مدفوعة غير مثبت/);
+      assert.ok(!stream.name.includes('مباشر') && !stream.name.includes('✓'));
+    }
+    const dima = result.streams.findIndex(s => s.name === 'ديما تون · مباشر — أساسي مؤقتًا');
+    assert.equal(dima, 0, 'Eligible Dima is listed first');
+    assert.ok(dima < result.streams.indexOf(uqload[0]),
+      'Keep the Dima-first and in-app alternatives ahead of Uqload pages that open outside Nuvio');
   }
 });
 
@@ -191,6 +315,49 @@ test('Range proxy forwards seeking headers and preserves partial-content respons
   } finally { globalThis.fetch = original; }
 });
 
+
+test('Lulustream HLS proxy preserves the canonical Referer and Origin for playlist and segments', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const originalFetch = globalThis.fetch;
+  const embed = 'https://lulustream.com/e/qzo743fgg29c';
+  const player = 'https://luplaylu.com/e/qzo743fgg29c';
+  const master = 'https://ab12.tnmr.org/hls/master.m3u8?sig=fixture';
+  const segment = 'https://ab12.tnmr.org/hls/segment-00001.ts?sig=fixture';
+  const requests = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = String(input);
+    requests.push({ url, headers: options.headers });
+    if (url === player) return new Response(`<script>file="${master}"</script>`);
+    if (url === master) return new Response(
+      `#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n${segment}\n#EXT-X-ENDLIST\n`,
+      { headers: { 'content-type': 'application/vnd.apple.mpegurl' } },
+    );
+    if (url === segment) return new Response(new Uint8Array(376).fill(0x47), {
+      headers: { 'content-type': 'video/mp2t' },
+    });
+    throw new Error('Unexpected fetch ' + url);
+  };
+  try {
+    const token = Buffer.from(embed).toString('base64url');
+    const response = await worker.fetch(new Request('https://addon.example/proxy/embed.m3u8?u=' + token), {}, {});
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type') || '', /mpegurl/i);
+    const playlist = await response.text();
+    const proxiedSegment = playlist.split(/\r?\n/).find(line => line.startsWith('https://addon.example/proxy?'));
+    assert.ok(proxiedSegment, 'The HLS segment must be an in-app media URL');
+    const media = await worker.fetch(new Request(proxiedSegment), {}, {});
+    assert.equal(media.status, 200);
+    assert.equal(media.headers.get('content-type'), 'video/mp2t');
+    assert.equal((await media.arrayBuffer()).byteLength, 376);
+    assert.ok(!requests.some(row => row.url === embed), 'Resolve through luplaylu.com instead of the unusable canonical upload host');
+    for (const url of [player, master, segment]) {
+      const request = requests.find(row => row.url === url);
+      assert.ok(request, 'Expected upstream request to ' + new URL(url).hostname);
+      assert.equal(headerValue(request.headers, 'referer'), 'https://lulustream.com/');
+      assert.equal(headerValue(request.headers, 'origin'), 'https://lulustream.com');
+    }
+  } finally { globalThis.fetch = originalFetch; }
+});
 
 test('Proxy manually follows allowed redirects and blocks off-allowlist redirect destinations', async () => {
   const { default: worker } = await import('../worker-addon.js');
@@ -273,6 +440,7 @@ test('Embed proxy validates HLS redirects and rewrites URIs from the final allow
       if (name === './lib/hosts') return {
         UA: 'test-agent', unwrapEmbed: value => value,
         resolveHost: async embedUrl => ({ url: mode === 'hls' ? initial : mediaInitial, type: mode === 'hls' ? 'hls' : 'file', referer: embedUrl }),
+        mediaRequestHeaders: hosts.mediaRequestHeaders,
       };
       if (name === './lib/async-tools') return asyncTools;
       if (name === './lib/safe-fetch') return {
@@ -377,4 +545,40 @@ test('Permitted wrappers cannot resolve arbitrary inner domains', async () => {
   assert.equal(response.status, 403);
   const resolveResponse = await worker.fetch(new Request('https://addon.example/resolve/' + encodeURIComponent(wrapper)), {}, {});
   assert.equal(resolveResponse.status, 403);
+});
+
+test('Lulustream iimag wrapper normalizes to the player alias and rewrites HLS', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  const player = 'https://lulustream.com/e/qzo743fgg29c';
+  const alias = 'https://luplaylu.com/e/qzo743fgg29c';
+  const media = 'https://ab12.tnmr.org/hls/master.m3u8';
+  globalThis.fetch = async (url, options) => {
+    url = String(url);
+    calls.push({ url, headers: options.headers });
+    if (url === alias) return new Response(`<script>file="${media}"</script>`);
+    if (url === media) return new Response(`#EXTM3U
+#EXTINF:10,
+chunk.ts
+#EXT-X-ENDLIST`, {
+      headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+    });
+    throw new Error('Unexpected upstream fetch ' + url);
+  };
+  try {
+    const wrapper = 'https://iimag.top/embed2/?id=' + encodeURIComponent(player);
+    const token = Buffer.from(wrapper).toString('base64url');
+    const response = await worker.fetch(new Request('https://addon.example/proxy/embed.m3u8?u=' + token), {}, {});
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.match(response.headers.get('content-type'), /mpegurl/i);
+    const playlist = await response.text();
+    assert.match(playlist, /#EXTM3U/);
+    assert.ok(playlist.includes('https://addon.example/proxy?u='));
+    assert.deepEqual(calls.map(call => call.url), [alias, media]);
+    for (const call of calls) {
+      assert.equal(headerValue(call.headers, 'referer'), 'https://lulustream.com/');
+      assert.equal(headerValue(call.headers, 'origin'), 'https://lulustream.com');
+    }
+  } finally { globalThis.fetch = originalFetch; }
 });
