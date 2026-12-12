@@ -27,7 +27,7 @@ const NAME = 'كرتون زمان';
 // Lulustream's old 403 was measured without the Origin header its CDN expects;
 // do not keep that stale result as a host-level dead label.
 const DEAD_FROM_EDGE = /savefiles|hgcloud|streamhg/i;
-const VERSION = "3.14.1";
+const VERSION = "3.14.2";
 const ID = 'community.stardima';
 const CHUNK_SIZE = 450; // items per chunked catalog
 const CATALOG_PAGE_SIZE = 100;
@@ -754,11 +754,10 @@ function jcStreams(fresh, origin, label, group) {
   ];
 }
 
-// ---- direct-copy fallback -------------------------------------------------
-// Some hosts block the cloud (and block players that do not look like Chrome).
-// dima.json holds a third source whose files are plain MP4s with CORS "*", so the
-// device fetches them itself — nothing of ours sits in the media path. It is a
-// lifeboat: only offered when the embedded hosts cannot be played.
+// ---- qualified Dima direct source ----------------------------------------
+// The embedded audit admits exact normalized-title mappings only. At runtime we
+// also require the same part and episode coordinate to exist in Dima's index.
+// This priority does not certify matching dubs/edits or live media availability.
 function dimaEpisode(slug, season, episode) {
   const D = INDEX.dima;
   if (!D || !D.series || !D.playbackMap) return null;
@@ -781,10 +780,10 @@ function dimaStreams(slug, season, episode) {
   const u = dimaEpisode(slug, season, episode);
   if (!u) return [];
   return [{
-    name: 'ديما تون — احتياطي',
-    title: `الجزء ${season} الحلقة ${episode} — مصدر بديل مباشر`,
+    name: 'ديما تون · مباشر — أساسي مؤقتًا',
+    title: `الجزء ${season} الحلقة ${episode} — رابط ديما تون`,
     url: u,
-    behaviorHints: { notWebReady: true, bingeGroup: 'dimatoon-backup|' + slug, filename: `dimatoon-${slug}-S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}.mp4` },
+    behaviorHints: { notWebReady: true, bingeGroup: 'dimatoon-primary|' + slug, filename: `dimatoon-${slug}-S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}.mp4` },
   }];
 }
 
@@ -848,7 +847,7 @@ function dimaArtwork(s) {
 function dimaCard(s, origin) {
   return { id: dimaKey(s), type: 'series', name: dimaName(s),
     poster: dimaArtwork(s) || `${origin}/logo.png`, posterShape: 'poster',
-    description: 'مصدر بديل: ديما تون — روابط مباشرة من فهرس محفوظ، توفر الفيديو غير مضمون.' + (dimaName(s).includes('مجموعة الجزء') ? ' تسمية المجموعة من مجلد المصدر؛ ترقيم الحلقات الداخلي محفوظ كما هو.' : '') };
+    description: 'ديما تون — روابط مباشرة من فهرس محفوظ، توفر الفيديو غير مضمون.' + (dimaName(s).includes('مجموعة الجزء') ? ' تسمية المجموعة من مجلد المصدر؛ ترقيم الحلقات الداخلي محفوظ كما هو.' : '') };
 }
 function dimaIndependentStreams(s, season, episode) {
   // Exact part+episode only. Never silently substitute a different season.
@@ -1037,8 +1036,11 @@ async function buildManifest(url) {
   const mList = (((INDEX.movies || {}).items) || []).filter(it => !isAlias(it[0]));
   const sN = sList.length + jcStandalone('series').length + dimaUnifiedCards(url.origin).length;
   const mN = mList.length + jcStandalone('movies').length;
-  const catalogs = [...series, { id: 'dimatoon', type: 'series', name: '📺 ديما تون — مصدر بديل', extra: searchExtra }, ...movies]
-    .map((catalog) => ({
+  const catalogs = [
+    { id: 'dimatoon', type: 'series', name: '📺 ديما تون — المسلسلات (الأساسي مؤقتًا)', extra: searchExtra },
+    ...series,
+    ...movies,
+  ].map((catalog) => ({
       ...catalog,
       // Nuvio advances skip by the previous response length. Keep this in sync
       // with the endpoint's page size; Stremio safely ignores this extension.
@@ -1046,7 +1048,7 @@ async function buildManifest(url) {
     }));
   return {
     id: ID, version: VERSION, name: NAME,
-    description: 'فهرس محفوظ (الأعداد من آخر تحديث) — ' + sN + ' مسلسل و' + mN + ' فيلم، مرتبة أبجديًا مع الحلقات وبث مباشر',
+    description: 'كتالوج ديما تون أولًا مؤقتًا؛ كتالوجات ستارديما اختيارية — فهرس محفوظ: ' + sN + ' مسلسل و' + mN + ' فيلم.',
     logo: `${url.origin}/logo.png`,
     background: `${url.origin}/background.svg`,
     resources: ['catalog', 'meta', 'stream'], types: ['series', 'movie'],
@@ -1278,8 +1280,8 @@ const BACKGROUND_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192
 // Informational Stremio/Nuvio row, never a fake playable URL.
 const PLAYBACK_MESSAGES = {
   metadata_unavailable: 'تعذّر تحديد الحلقة من بيانات المصدر — جرّب لاحقًا أو افتح قائمة ديما تون المستقلة.',
-  source_unavailable: 'تعذّر جلب روابط التشغيل من المصدر — جرّب لاحقًا. لا يتوفر بديل مطابق لهذه الحلقة في الطلب الحالي.',
-  no_sources: 'لا توجد روابط تشغيل متاحة في الطلب الحالي، ولا نسخة احتياطية مطابقة لهذه الحلقة.',
+  source_unavailable: 'تعذّر جلب روابط التشغيل من المصدر — جرّب لاحقًا. لا يوجد رابط ديما تون مطابق لهذه الحلقة في الطلب الحالي.',
+  no_sources: 'لا توجد روابط تشغيل متاحة، ولا رابط ديما تون مطابق لهذا الجزء والحلقة.',
   secondary_unavailable: 'لم يوفّر المصدر البديل رابط تشغيل حاليًا — جرّب لاحقًا أو اختر مصدرًا آخر.',
 };
 function streamJson(body) {
@@ -2149,17 +2151,18 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       return rows;
     });
     for (const rows of targetRows) collected.push(...rows);
-    // Lifeboat: a plain MP4 the device can fetch itself, when this work has one.
-    let direct = [];
+    // Prefer Dima only when the audited title mapping and exact part/episode exist.
+    // Otherwise this stays empty and the usual Stardima/JCartoon order is unchanged.
+    let dimaPrimary = [];
     try {
       if (type === 'series') {
         let epNo = null, season = 1;
         const mm = await seriesMeta(slug);
         const v = ((mm && mm.videos) || []).find((x) => String(x.episodeId || String(x.id).split(':').pop()) === String(useEpId));
         if (v) { epNo = v.episode || null; season = v.season || 1; }
-        if (epNo != null) direct = dimaStreams(slug, season, epNo);
+        if (epNo != null) dimaPrimary = dimaStreams(slug, season, epNo);
       }
-    } catch (e) { /* no direct copy for this one */ }
+    } catch (e) { /* no eligible Dima source for this episode */ }
     await withTimeout(jcTask, Math.max(0, jcDeadline - Date.now()), undefined);
     const isLuluStream = (s) => /lulustream|luplaylu/i.test(s.name || '');
     const luluProxy = collected.filter((s) => isLuluStream(s) && (s.name || '').includes('سحابي') && s.url);
@@ -2168,9 +2171,10 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     const directFast = collected.filter((s) => (s.name || '').includes('مباشر') && !luluRows.has(s));
     const externalLinks = collected.filter((s) => !!s.externalUrl && !s.url);
     const cloudFallback = collected.filter((s) => !(s.name || '').includes('مباشر') && !s.externalUrl && !luluRows.has(s));
-    // Lulustream may bind signed playlists to the resolver's egress IP, so its
-    // in-app HLS proxy goes first; the header-bearing direct media URL stays as backup.
-    const finalStreams = [...luluProxy, ...directFast, ...luluDirect, ...cloudFallback, ...jcFirst, ...direct, ...externalLinks];
+    // Dima is listed first only for an audited exact-title mapping with a matching
+    // source coordinate; keep all Stardima/JCartoon alternatives directly behind it.
+    // Lulustream's in-app HLS proxy stays ahead of its header-bearing direct URL.
+    const finalStreams = [...dimaPrimary, ...luluProxy, ...directFast, ...luluDirect, ...cloudFallback, ...jcFirst, ...externalLinks];
     if (!finalStreams.length) return playbackUnavailable(sourceUnavailable ? 'source_unavailable' : 'no_sources', url.origin);
     return streamJson({ streams: finalStreams });
   }

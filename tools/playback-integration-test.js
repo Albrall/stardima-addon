@@ -119,7 +119,8 @@ test('Hyperwatching discovery is concurrent, stable and skips pending uploads', 
   assert.deepEqual(Array.from(result.servers, s => s.name), ['server-0', 'server-1', 'server-2', 'server-3']);
 });
 
-function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, serverName = 'test', serverHealthValue = 'ok' } = {}) {
+function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, serverName = 'test', serverHealthValue = 'ok',
+  dimaEligible = true, dimaEpisodes = [1, 2] } = {}) {
   let metaCalls = 0, serverCalls = 0, active = 0, peak = 0;
   const family = { sec: 'series', members: [{ slug: 'show', label: 'مدبلج' }, { slug: 'copy', label: 'نسخة أخرى' }] };
   const index = {
@@ -128,7 +129,8 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
     families: { families: { show: family }, memberOf: { show: 'show', copy: 'show' }, epMap: { show: {
       '1:1': [['show', '101'], ['copy', '201']], '1:2': [['show', '102'], ['copy', '202']],
     } } },
-    dima: { series: [{ n: 'مسلسل الاختبار', parts: [{ p: 1, f: 'test', b: 'https://media.example/', e: [1, 2] }] }], map: { show: 0 }, playbackMap: { show: 0 } },
+    dima: { series: [{ n: 'مسلسل الاختبار', parts: [{ p: 1, f: 'test', b: 'https://media.example/', e: dimaEpisodes }] }],
+      map: { show: 0 }, playbackMap: dimaEligible ? { show: 0 } : {} },
   };
   if (noFamily) index.families = {};
   const context = vm.createContext({
@@ -184,7 +186,7 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
   return { request, stats: () => ({ metaCalls, serverCalls, peak }) };
 }
 
-test('Full stream route parallelizes editions, preserves source priority and next-episode hints', async () => {
+test('Full stream route prefers eligible Dima then preserves Stardima alternatives and next-episode hints', async () => {
   const { request, stats } = routerFixture();
   // A /meta visit populates raw metadata without letting its rewritten public IDs corrupt playback.
   await request('/meta/series/stardima:show.json');
@@ -192,9 +194,10 @@ test('Full stream route parallelizes editions, preserves source priority and nex
   const two = await request('/stream/series/stardima:show:102.json');
   assert.equal(stats().metaCalls, 1, 'Reuse raw metadata from the detail screen and next episode');
   assert.equal(stats().peak, 2, 'Both editions should fetch concurrently');
-  assert.equal(one.streams.length, 5, 'Two primary direct/proxy pairs and one Dima backup');
-  assert.equal(one.streams.at(-1).name, 'ديما تون — احتياطي');
-  assert.ok(one.streams[0].url.startsWith('https://host.example/101'));
+  assert.equal(one.streams.length, 5, 'Two Stardima direct/proxy pairs and one eligible Dima stream');
+  assert.equal(one.streams[0].name, 'ديما تون · مباشر — أساسي مؤقتًا');
+  assert.equal(one.streams[0].url, 'https://media.example/test-1.mp4');
+  assert.ok(one.streams[1].url.startsWith('https://host.example/101'), 'Stardima remains as the next playable alternative');
   for (let i = 0; i < one.streams.length; i++) {
     assert.equal(one.streams[i].behaviorHints.bingeGroup, two.streams[i].behaviorHints.bingeGroup);
     assert.ok(one.streams[i].behaviorHints.filename.endsWith('S01E01.mp4'));
@@ -202,11 +205,23 @@ test('Full stream route parallelizes editions, preserves source priority and nex
   }
 });
 
-test('Source outage/empty responses keep a valid backup; login/pending notices remain honest', async () => {
+test('Dima is not promoted for excluded title mappings or missing part/episode coordinates', async () => {
+  for (const options of [{ dimaEligible: false }, { dimaEpisodes: [2] }]) {
+    const { request } = routerFixture(options);
+    const result = await request('/stream/series/stardima:show:101.json');
+    assert.equal(result.streams.length, 4);
+    assert.ok(result.streams[0].url.startsWith('https://host.example/101'),
+      'Without an eligible exact Dima coordinate, the usual Stardima source stays first');
+    assert.ok(!result.streams.some(stream => stream.name === 'ديما تون · مباشر — أساسي مؤقتًا'));
+  }
+});
+
+test('Source outage/empty responses keep a valid Dima-first stream; login/pending notices remain honest', async () => {
   for (const status of ['offline', 'empty', 'blocked', 'pending']) {
     const { request } = routerFixture({ status });
     const result = await request('/stream/series/stardima:show:101.json');
-    assert.ok(result.streams.some(s => s.name === 'ديما تون — احتياطي'), status);
+    assert.ok(result.streams.some(s => s.name === 'ديما تون · مباشر — أساسي مؤقتًا'), status);
+    assert.equal(result.streams[0].name, 'ديما تون · مباشر — أساسي مؤقتًا', 'Eligible Dima stays first during Stardima outages');
     if (status === 'blocked' || status === 'pending') {
       const info = result.streams.find(s => s.externalUrl);
       assert.ok(info);
@@ -257,9 +272,10 @@ test('Unverified Uqload HLS offers its official player, not another direct-HLS p
       assert.match(stream.title, /توافق أي خطة مدفوعة غير مثبت/);
       assert.ok(!stream.name.includes('مباشر') && !stream.name.includes('✓'));
     }
-    const dima = result.streams.findIndex(s => s.name === 'ديما تون — احتياطي');
-    assert.ok(dima >= 0 && dima < result.streams.indexOf(uqload[0]),
-      'Keep in-app alternatives ahead of Uqload pages that open outside Nuvio');
+    const dima = result.streams.findIndex(s => s.name === 'ديما تون · مباشر — أساسي مؤقتًا');
+    assert.equal(dima, 0, 'Eligible Dima is listed first');
+    assert.ok(dima < result.streams.indexOf(uqload[0]),
+      'Keep the Dima-first and in-app alternatives ahead of Uqload pages that open outside Nuvio');
   }
 });
 

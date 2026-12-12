@@ -1,4 +1,4 @@
-# Dima source census and unified catalog (3.12.0)
+# Dima source census and temporary catalog/playback priority
 
 ## Scope and counts
 
@@ -33,12 +33,18 @@ It found zero public movie posts; that is not proof there are no films elsewhere
 
 ## Catalog and identity rules
 
-- General series catalog and search now include Dima; its optional source shelf
-  remains available, but is no longer the only way to discover Dima works.
-- Existing audited playback mappings retain a single primary card, with Dima as
-  its existing alternative in the stream list. No new Stardima episode/edition
-  matches were approved by this change. Existing normalized-title eligibility
-  does not certify identical dubs or editions.
+- The dedicated Dima series catalog is first in both ordinary and chunked
+  manifests and is the temporary default; Stardima catalogs remain available
+  afterward as optional choices. The current Dima census has no public movie
+  posts, so Stardima movie catalogs remain available.
+- General series search and the unified Stardima catalog still include Dima
+  works without creating duplicate cards for exact-coverage legacy mappings.
+- For an existing audit-eligible exact-title mapping, the stream list places
+  Dima first only when the same part and episode coordinate exists; Stardima
+  playback options remain after it. Excluded mappings never get promoted, and
+  absent Dima coordinates do not fall through to another episode. No new
+  title/edition mappings were approved. Exact titles and matching numbers do
+  not certify an identical dub, edit, or episode content.
 - 168 native groups have every episode URL **and number** covered by one legacy
   work. These use that existing card instead of duplicating it.
 - 20 other native groups with usable episodes get source-native `dimanative-ID`
@@ -65,11 +71,13 @@ preserves the snapshot on the same non-main branch. A failed scan must not repla
 an existing snapshot. One runner received HTTP 403; that attempt stopped without
 writing data. A fresh runner completed the full scan.
 
-26 deterministic tests cover compatibility, offline source routes, unification,
-search, duplicate suppression, invalid episode rejection and parser exclusions,
-as well as the existing playback reliability tests. Build and syntax checks pass.
-Live validation details are recorded in the PR/workflow; bytes, Range seeking and
-next-source hints are technical samples, not full decoding/TV autoplay guarantees.
+Dima catalog paging, offline independence, legacy IDs, duplicate suppression,
+invalid part/episode rejection, and audited mapping eligibility are covered by
+`tools/unit-test.js`; playback ordering and non-promotion of excluded or missing
+coordinates are covered by `tools/playback-integration-test.js`. For this branch,
+`npm run build`, `npm test` (54/54), `npm run check`, and `npm run audit:dima`
+pass. Live bytes, Range seeking and next-source hints are technical samples, not
+full decoding/TV autoplay guarantees.
 
 ## Final live evidence
 
@@ -85,6 +93,10 @@ passed. The isolated Worker's `/health` returned `ok: true`, version `3.12.0`.
 | Dima Captain Tsubasa (`dimanative-22`) | 52 | 27 / 40 | pass |
 | Dima Ninja Turtles part 2 (`dimanative-196`) | 26 | 26 / 48 | pass |
 | Stardima Football (`video-98`) | 225 | 1614 / 14 | pass |
+
+This table records a historical run before the Dima-first stream ordering. It
+shows sampled media/Range behavior at that commit; it does not verify the new
+source order, a matching dub, or current availability.
 
 A direct request to the deployed **general catalog search**, not the Dima shelf,
 for كابتن تسوباسا returned both `tt7784442` (Stardima's 2018 entry) and

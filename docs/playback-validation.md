@@ -4,7 +4,7 @@ Date: 2026-11-28. This is sampled technical validation, not certification of the
 
 ## Deterministic checks
 
-`npm test` runs 53 unit/integration tests, including:
+`npm test` runs 54 unit/integration tests, including:
 
 - media signatures vs HTML/error pages; HLS playlist-to-segment traversal;
 - Lulustream redirect handling and canonical Referer/Origin on probe, playlist and segment requests;
@@ -15,7 +15,7 @@ Date: 2026-11-28. This is sampled technical validation, not certification of the
 - bounded parallel server discovery and upload-pending handling;
 - parallel edition lookup, shared raw metadata and discovery across viewers;
 - unmodified season/episode coordinates and separate presentation aliases;
-- primary sources before the Dima backup, including outage/login/pending scenarios;
+- Dima-first ordering only for an audit-eligible exact-title mapping with an exact part/episode coordinate; Stardima alternatives remain, excluded/missing mappings are not promoted, and outage/login/pending scenarios stay honest;
 - shared direct/cloud source groups and per-episode filenames;
 - forwarding Range and retaining 206/Content-Range;
 - empty metadata retry instead of poisoning the detail cache;
@@ -43,6 +43,10 @@ The source build, syntax check and offline Dima audit also pass.
 
 ## Live validation
 
+The workflow results below are historical and predate the Dima-first policy in
+this branch. They do not validate the new stream order; the current policy is
+covered by deterministic tests unless a fresh isolated test-worker run is recorded.
+
 Successful verification run (before the final /resolve forbidden-inner-target guard):
 https://github.com/Albrall/stardima-addon/actions/runs/46309431564
 
@@ -56,7 +60,7 @@ Environment: deployed isolated Cloudflare Worker, requested by a GitHub Actions 
 
 These timings are stream-list response times **after fetching the work's metadata**, not video start times or a before/after benchmark. Results depend on region, cache, and upstream availability. They are not promises for every title or network.
 
-Initial failed live checks were retained in GitHub Actions. They exposed the old source hostname returning unusable metadata and inconsistent direct/cloud source groups. The fixes were applied before recording the successful run; the test was not relaxed to accept a Dima backup as a primary-source success.
+Initial failed live checks were retained in GitHub Actions. They exposed the old source hostname returning unusable metadata and inconsistent direct/cloud source groups. Those live runs predate the Dima-first policy and validate the historical Stardima path only; the new priority is covered by deterministic checks here, not by those older live samples.
 
 ## Coverage and limits
 
@@ -74,4 +78,4 @@ Initial failed live checks were retained in GitHub Actions. They exposed the old
 2. Deploy the branch to the isolated validation Worker and run `live_checks`.
 3. Inspect any failed sample; never substitute success of the catalog endpoint for media validation.
 4. Review and merge the current branch to publish the intended package version to the main Worker.
-5. On the TV, verify video start, seeking in both directions, and automatic next episode for one primary and one backup work.
+5. On the TV, verify video start, seeking both directions, and next-episode behavior for one Dima-first eligible match and one Stardima-only/unmatched work; playback auto-failover is not guaranteed.

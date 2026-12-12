@@ -10,7 +10,7 @@ const { ALLOWED_TARGET_DOMAINS } = require('../src/lib/safe-fetch.js');
 const { UA, mediaRequestHeaders } = require('../src/lib/hosts.js');
 const base = (process.env.ADDON_URL || '').replace(/\/$/, '');
 if (!/^https?:\/\//.test(base)) throw new Error('Set ADDON_URL to the instance being validated');
-// Direct Dima backups use this CDN rather than the Worker proxy's allowlist.
+// Dima direct-media URLs use this CDN rather than the Worker proxy's allowlist.
 // Keep it explicit so the smoke probe can test those URLs without widening the addon proxy.
 const allowedHosts = [...new Set([new URL(base).hostname, ...ALLOWED_TARGET_DOMAINS, 'site.word.tn'])];
 const report = { checkedAt: new Date().toISOString(), addon: base, samples: [], targetEpisode: null, limitations: [
@@ -320,7 +320,13 @@ async function check(id, source) {
     const a = await get('/stream/series/' + encodeURIComponent(first.id) + '.json');
     const b = await get('/stream/series/' + encodeURIComponent(first.id) + '.json');
     row.coldStreamMs = a.ms; row.warmStreamMs = b.ms;
-    const streams = b.data.streams?.filter(s => s.url && (source !== 'primary' || !/ديما تون|jcartoon/i.test(s.name || ''))) || [];
+    const streamRows = b.data.streams || [];
+    if (source === 'dima-first') {
+      if (!/ديما تون/i.test(streamRows[0]?.name || '')) throw new Error('Eligible mapped episode did not list Dima first');
+      row.stardimaAlternativeAvailable = streamRows.some(s => s.url && !/ديما تون|jcartoon/i.test(s.name || ''));
+      if (!row.stardimaAlternativeAvailable) throw new Error('Mapped episode did not retain a Stardima alternative');
+    }
+    const streams = streamRows.filter(s => s.url && (source !== 'dima-first' || /ديما تون/i.test(s.name || '')));
     if (!streams.length) throw new Error('No playable stream rows');
     let tested = null;
     for (const s of streams.slice(0, 3)) {
@@ -329,13 +335,6 @@ async function check(id, source) {
     }
     if (!tested) throw new Error('No sampled stream returned recognized media bytes');
     row.mediaBytes = true; row.streamName = tested.name;
-    if (source === 'primary') {
-      const cloud = streams.find(s => s.url.startsWith(base + '/proxy/embed?'));
-      if (cloud) {
-        row.cloudMediaBytes = await probeMedia(cloud.url, { timeout: 15000, allowedHosts });
-        if (!row.cloudMediaBytes) throw new Error('Primary cloud alternative did not return media bytes');
-      }
-    }
     // Only progressive MP4 is required to support byte-range seeking here.
     if (/\.mp4(?:\?|$)/i.test(tested.url)) {
       const range = await fetch(tested.url, { signal: AbortSignal.timeout(10000), headers: {
@@ -364,7 +363,7 @@ try {
   await check('dimatoon-football-heroes-part-1', 'dima');
   await check('dimanative-22', 'dima-native');
   await check('dimanative-196', 'dima-native');
-  await check('stardima:video-98', 'primary');
+  await check('stardima:video-98', 'dima-first');
 } catch (e) { report.error = e.message; }
 report.ok = !report.error && report.samples.length === 5 && report.samples.every(s => s.ok)
   && report.targetEpisode?.lulustreamOk === true;

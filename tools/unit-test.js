@@ -476,11 +476,13 @@ test('Worker Bundle Integration Check', async () => {
   assert.match(manifest.logo, /logo\.png$/);
   assert.match(manifest.background, /background\.svg/);
   const catalogIds = manifest.catalogs.map(c => c.id);
+  assert.ok(catalogIds.includes('dimatoon'));
   assert.ok(catalogIds.includes('stardima-new'));
   assert.ok(catalogIds.includes('stardima-spacetoon'));
   assert.ok(catalogIds.includes('stardima-classic'));
-  assert.equal(manifest.catalogs[0].id, 'stardima-new');
-  assert.match(manifest.catalogs[0].name, /أحدث المسلسلات/);
+  assert.equal(manifest.catalogs[0].id, 'dimatoon', 'Dima is the first/default series catalog');
+  assert.match(manifest.catalogs[0].name, /ديما تون.*الأساسي مؤقتًا/);
+  assert.ok(catalogIds.indexOf('stardima') > catalogIds.indexOf('dimatoon'), 'Stardima catalog remains available after Dima');
 
   // Test /logo.svg endpoint
   const logoReq = new Request('http://localhost:7000/logo.svg');
@@ -769,6 +771,7 @@ test('Nuvio paging follows skip/pageSize and never depends on User-Agent', async
       'Standalone Dima pages must not overlap');
 
     const chunkManifest = await (await worker.fetch(new Request('https://addon.example/manifest.json?mode=chunked', { headers: nuvioHeaders }), {}, ctx)).json();
+    assert.equal(chunkManifest.catalogs[0].id, 'dimatoon', 'Dima stays the first catalog in chunked mode');
     const chunkIds = chunkManifest.catalogs.map(c => c.id).filter(id => /^stardima-s\d+$/.test(id));
     assert.ok(chunkIds.length > 1);
     for (const catalog of chunkManifest.catalogs.filter(c => /^stardima-[sm]\d+$/.test(c.id))) {
@@ -883,7 +886,7 @@ test('Dima standalone shelf works with all upstream requests offline', async () 
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('Dima backup requires exact mapped season and episode', async () => {
+test('Dima-first playback requires an eligible mapping and exact part/episode', async () => {
   const fs = await import('node:fs');
   const vm = await import('node:vm');
   const source = fs.readFileSync(path.join(__dirname, '../src/worker-router.js'), 'utf8');
@@ -902,10 +905,10 @@ test('Dima backup requires exact mapped season and episode', async () => {
     ['unknown', 1, 1], ['mapped', 3, 1], ['mapped', 1, 2], ['mapped', 1, '1junk'],
   ]) assert.equal(context.dimaEpisode(slug, season, episode), null);
   const stream = context.dimaStreams('mapped', 2, 1)[0];
-  assert.equal(stream.name, 'ديما تون — احتياطي');
+  assert.equal(stream.name, 'ديما تون · مباشر — أساسي مؤقتًا');
   assert.ok(!stream.name.includes('✓'));
-  assert.ok(source.includes('const finalStreams = [...luluProxy, ...directFast, ...luluDirect, ...cloudFallback, ...jcFirst, ...direct, ...externalLinks];'),
-    'The in-app Lulustream route and primary playable sources must precede Dima backup and external-only pages must come last');
+  assert.ok(source.includes('const finalStreams = [...dimaPrimary, ...luluProxy, ...directFast, ...luluDirect, ...cloudFallback, ...jcFirst, ...externalLinks];'),
+    'Dima must lead only the eligible mapped episode; Stardima/JCartoon alternatives follow and external-only pages stay last');
 });
 
 test('Media probe rejects error pages and verifies HLS media bytes', async () => {
@@ -1089,7 +1092,7 @@ test('TMDB collisions route to the playable Stardima record and keep TMDB episod
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('Dima presentation fixes names without changing episode identity or backup eligibility', async () => {
+test('Dima presentation fixes names without changing episode identity or playback eligibility', async () => {
   const { default: worker } = await import('../worker-addon.js');
   const dima = require('../src/dima.json');
   const { auditDima } = require('../src/lib/dima-audit.js');
@@ -1183,7 +1186,7 @@ test('Unified catalog/search includes native Dima and keeps stable legacy routes
     assert.deepEqual((await get('/stream/series/' + id + ':1:99999.json')).streams, []);
     for (const i of new Set(Object.values(audit.playbackMap))) {
       const key = 'dimatoon-' + legacy.series[i].parts[0].f;
-      assert.ok(!metas.some(m => m.id === key), 'Existing mapped backup must not duplicate its primary card');
+      assert.ok(!metas.some(m => m.id === key), 'Mapped Dima aliases stay deduplicated from the unified catalog card');
       assert.ok((await get('/meta/series/' + key + '.json')).meta.videos.length, 'Old ID stays available');
     }
     for (const w of library.works.filter(w => w.legacy)) {
