@@ -278,14 +278,16 @@ test('Lulustream stays an in-app HLS URL when probing cannot verify encrypted me
   assert.ok(!lulu[0].title.includes('dead') && !lulu[0].title.includes('قد لا يعمل'));
 });
 
-test('Unverified Uqload offers a no-proxy direct test with provider headers plus its embed fallback', async () => {
+test('Unverified Uqload offers direct, Worker-proxy, and official-player choices', async () => {
   for (const serverHealthValue of ['bad', 'unknown']) {
     const { request } = routerFixture({ serverName: 'Uqload', serverHealthValue });
     const result = await request('/stream/series/stardima:show:101.json');
     const uqload = result.streams.filter(s => /uqload/i.test(s.name || ''));
-    const direct = uqload.filter(s => s.url);
+    const direct = uqload.filter(s => s.url && /^https:\/\/strm\d+\.uqload\./i.test(s.url));
+    const proxy = uqload.filter(s => s.url && /^https:\/\/addon\.example\/proxy\/embed\?/i.test(s.url));
     const external = uqload.filter(s => s.externalUrl);
     assert.equal(direct.length, 2, 'Try a fresh direct Uqload URL for both editions, even if the Worker probe is inconclusive');
+    assert.equal(proxy.length, 2, 'Offer the Worker-side retry/proxy for both editions');
     assert.equal(external.length, 2, 'Keep the official Uqload player as a fallback');
     for (const stream of direct) {
       assert.equal(stream.url, 'https://strm2.uqload.vc/hls2/episode/master.m3u8?token=fixture');
@@ -294,13 +296,22 @@ test('Unverified Uqload offers a no-proxy direct test with provider headers plus
       assert.equal(stream.behaviorHints.proxyHeaders.request.Origin, 'https://uqload.vc');
       assert.ok(!stream.url.includes('/taunt/promo/'));
     }
+    for (const stream of proxy) {
+      const target = new URL(stream.url);
+      assert.equal(target.pathname, '/proxy/embed');
+      assert.match(Buffer.from(target.searchParams.get('u'), 'base64url').toString(),
+        /^https:\/\/uqload\.vc\/embed-(101|201)\.html$/);
+      assert.match(stream.name, /بروكسي تجريبي/);
+      assert.equal(stream.behaviorHints.proxyHeaders, undefined, 'Worker proxy supplies provider headers upstream');
+    }
     for (const stream of external) {
       assert.equal(stream.url, undefined);
       assert.match(stream.externalUrl, /^https:\/\/uqload\.vc\/embed-(101|201)\.html$/);
     }
     const dima = result.streams.findIndex(s => s.name === 'ديما تون · مباشر — أساسي مؤقتًا');
     assert.equal(dima, 0, 'Eligible Dima is listed first');
-    assert.ok(dima < result.streams.indexOf(direct[0]), 'Existing playable alternatives stay ahead of the Uqload test row');
+    assert.ok(dima < result.streams.indexOf(direct[0]), 'Existing playable alternatives stay ahead of the Uqload direct test row');
+    assert.ok(dima < result.streams.indexOf(proxy[0]), 'Existing playable alternatives stay ahead of the Uqload proxy test row');
   }
 });
 
@@ -311,7 +322,11 @@ test('Uqload promo paths are never offered as direct streams', async () => {
   });
   const result = await request('/stream/series/stardima:show:101.json');
   const uqload = result.streams.filter(s => /uqload/i.test(s.name || ''));
-  assert.equal(uqload.filter(s => s.url).length, 0, 'Reject the promotional HLS source');
+  const direct = uqload.filter(s => s.url && /^https:\/\/strm\d+\.uqload\./i.test(s.url));
+  const proxy = uqload.filter(s => s.url && /^https:\/\/addon\.example\/proxy\/embed\?/i.test(s.url));
+  assert.equal(direct.length, 0, 'Reject the promotional HLS source');
+  assert.equal(proxy.length, 2, 'Keep only the guarded Worker retry, not the promo target');
+  assert.ok(proxy.every(s => !s.url.includes('/taunt/promo/')));
   assert.equal(uqload.filter(s => s.externalUrl).length, 2, 'Retain the official embed fallback');
 });
 test('Range proxy forwards seeking headers and preserves partial-content response', async () => {
@@ -376,6 +391,47 @@ test('Lulustream HLS proxy preserves the canonical Referer and Origin for playli
       assert.ok(request, 'Expected upstream request to ' + new URL(url).hostname);
       assert.equal(headerValue(request.headers, 'referer'), 'https://lulustream.com/');
       assert.equal(headerValue(request.headers, 'origin'), 'https://lulustream.com');
+    }
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Uqload Worker proxy resolves the embed, applies provider headers and rewrites HLS segments', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const originalFetch = globalThis.fetch;
+  const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';
+  const master = 'https://strm2.uqload.vc/hls2/file/master.m3u8?token=fixture';
+  const segment = 'https://strm2.uqload.vc/hls2/file/segment-00001.ts?token=fixture';
+  const requests = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = String(input);
+    requests.push({ url, headers: options.headers });
+    if (url === embed) return new Response(`<script>sources=[{file:"${master}"}]</script>`);
+    if (url === master) return new Response(
+      `#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nsegment-00001.ts?token=fixture\n#EXT-X-ENDLIST\n`,
+      { headers: { 'content-type': 'application/vnd.apple.mpegurl' } },
+    );
+    if (url === segment) return new Response(new Uint8Array(376).fill(0x47), {
+      headers: { 'content-type': 'video/mp2t' },
+    });
+    throw new Error('Unexpected fetch ' + url);
+  };
+  try {
+    const token = Buffer.from(embed).toString('base64url');
+    const response = await worker.fetch(new Request('https://addon.example/proxy/embed?u=' + token), {}, {});
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type') || '', /mpegurl/i);
+    const playlist = await response.text();
+    const proxiedSegment = playlist.split(/\r?\n/).find(line => line.startsWith('https://addon.example/proxy?'));
+    assert.ok(proxiedSegment, 'The HLS segment must be served through the add-on proxy');
+    const media = await worker.fetch(new Request(proxiedSegment), {}, {});
+    assert.equal(media.status, 200);
+    assert.equal(media.headers.get('content-type'), 'video/mp2t');
+    assert.equal((await media.arrayBuffer()).byteLength, 376);
+    for (const url of [embed, master, segment]) {
+      const request = requests.find(row => row.url === url);
+      assert.ok(request, 'Expected upstream request to ' + new URL(url).hostname);
+      assert.equal(headerValue(request.headers, 'referer'), 'https://uqload.vc/');
+      assert.equal(headerValue(request.headers, 'origin'), 'https://uqload.vc');
     }
   } finally { globalThis.fetch = originalFetch; }
 });

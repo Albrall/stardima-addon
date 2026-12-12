@@ -2122,6 +2122,21 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
               },
             });
           }
+          // Second trial: resolve the player again at playback time through the
+          // Worker proxy. It has a longer retry budget and can serve HLS segments with
+          // provider Referer/Origin even if the stream-list probe was inconclusive.
+          // resolveHost still rejects Uqload's known promo playlist, so this cannot
+          // turn the ad asset into an episode stream.
+          rows.push({
+            name: srv.name + marks + ' · بروكسي تجريبي',
+            title: (t.label ? t.label + ' · ' : '') + 'تجربة تشغيل Uqload داخل Nuvio عبر بروكسي Worker مع Referer/Origin المصدر؛ قد يتأخر بدء التشغيل',
+            url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
+            behaviorHints: {
+              notWebReady: true,
+              bingeGroup: bingeGroup(srv),
+              filename: episodeFilename(srv),
+            },
+          });
           rows.push({
             name: srv.name + marks + ' · فتح خارجي',
             title: (t.label ? t.label + ' · ' : '') + 'صفحة Uqload الأصلية كخيار احتياطي',
