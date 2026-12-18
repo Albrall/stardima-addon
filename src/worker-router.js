@@ -17,10 +17,9 @@ const NAME = 'كرتون زمان';
 // Historical probes after the move off Cloudflare (2026-10-12), on Deno Deploy:
 //   Mixdrop  ✓ MP4 on one sample; Uqload ✓ HLS after unwrapping its wrapper
 //   Streamhg/Savefiles failed on the tested samples (not a host-wide verdict)
-// Lulustream's old 403 was measured without the Origin header its CDN expects;
-// do not keep that stale result as a host-level dead label.
-// Reset stale pre-Relay edge labels; no host is marked dead until this branch's
-// live sample report is available. Episode probes still mark real failures.
+// The latest live Lulustream sample returned CDN HTTP 403 across canonical,
+// alias and no-Origin/Referer requests. Keep host ranking neutral; provide a signed
+// Deno Relay fallback and promote only sources that pass a fresh episode byte probe.
 const DEAD_FROM_EDGE = null;
 const VERSION = '3.11.0';
 const ID = 'community.stardima';
@@ -1389,6 +1388,18 @@ function isUqloadEmbedUrl(embedUrl) {
     return (uqloadHost || wrapperHost) && isPermittedHost(embedUrl) && isPermittedHost(inner);
   } catch (e) { return false; }
 }
+function isLulustreamEmbedUrl(embedUrl) {
+  try {
+    const inner = unwrapEmbed(embedUrl);
+    if (new URL(embedUrl).protocol !== 'https:' || new URL(inner).protocol !== 'https:') return false;
+    const host = new URL(inner).hostname.toLowerCase();
+    return /^(?:[a-z0-9-]+\.)*(?:lulustream\.com|luplaylu\.com)$/.test(host)
+      && isPermittedHost(embedUrl) && isPermittedHost(inner);
+  } catch (e) { return false; }
+}
+function isRelayEmbedUrl(embedUrl) {
+  return isUqloadEmbedUrl(embedUrl) || isLulustreamEmbedUrl(embedUrl);
+}
 function isSafeResolvedMedia(value) {
   return isSafePublicHttpsUrl(value);
 }
@@ -1414,7 +1425,7 @@ async function resolveViaRelay(embedUrl, env) {
 }
 async function relayEmbedUrl(embedUrl, env) {
   const settings = relaySettings(env);
-  if (!settings || !isUqloadEmbedUrl(embedUrl)) return null;
+  if (!settings || !isRelayEmbedUrl(embedUrl)) return null;
   try {
     const token = await signRouteToken({ kind: 'relay-embed', embed: String(embedUrl) }, settings.secret);
     return `${settings.base}/relay/v1/embed?t=${encodeURIComponent(token)}`;
@@ -2211,7 +2222,22 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         // Wrappers aside, judge the host that actually serves the file.
         const realUrl = unwrapEmbed(srv.embedUrl);
         const isUqload = isUqloadServer(srv);
+        const isLulustream = isLulustreamServer(srv);
         const health = serverHealth(srv);
+        // Lulustream's CDN can reject the Worker egress even when its embed
+        // resolves. Keep a signed Deno Relay fallback; its media handler follows
+        // only safe public HTTPS redirects and rewrites every HLS child resource.
+        if (isLulustream) {
+          const relayUrl = await relayEmbedUrl(srv.embedUrl, env);
+          if (relayUrl) {
+            rows.push({
+              name: srv.name + ' · سحابي Relay',
+              title: (t.label ? t.label + ' · ' : '') + 'بروكسي وسائط احتياطي خارج Cloudflare مع تحويلات CDN آمنة',
+              url: relayUrl,
+              behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
+            });
+          }
+        }
         // Experimental no-proxy Uqload path: resolve a fresh player URL and hand it
         // to Nuvio with the provider's Referer. Some Workers fail the media probe even
         // when a client-side player can fetch the same URL. Never expose the known
