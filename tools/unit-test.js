@@ -107,12 +107,46 @@ test('Safe fetch revalidates every redirect and applies browser-style POST downg
     }, [], ['cdn-a.edge-example.net'], true);
   assert.equal(dynamic.response.status, 200);
   assert.equal(dynamicCalls, 2, 'A public dynamic CDN redirect is checked and followed');
+
+  // Signed media targets can rotate through several unlisted CDN hosts. Include
+  // every hop in this request-local allowlist, including a runtime-reported URL.
+  const signedTarget = 'https://cdn-a.edge-example.net/hls/segment.ts?sig=1';
+  const reportedRedirect = 'https://cdn-b.edge-example.org/hls/segment.ts?sig=2';
+  const secondRedirect = 'https://cdn-c.edge-example.io/hls/segment.ts?sig=3';
+  const finalRedirect = 'https://cdn-d.edge-example.co/hls/segment.ts?sig=4';
+  const dynamicChainCalls = [];
+  const dynamicChain = await safeFetch.fetchAllowed(signedTarget, {}, 1000, async input => {
+    const requestUrl = String(input);
+    dynamicChainCalls.push(requestUrl);
+    if (requestUrl === signedTarget) {
+      const response = new Response(null, { status: 302, headers: { location: 'stage-2.ts?sig=2' } });
+      Object.defineProperty(response, 'url', { value: reportedRedirect });
+      return response;
+    }
+    if (requestUrl === 'https://cdn-b.edge-example.org/hls/stage-2.ts?sig=2') {
+      return new Response(null, { status: 307, headers: { location: secondRedirect } });
+    }
+    if (requestUrl === secondRedirect) {
+      return new Response(null, { status: 302, headers: { location: finalRedirect } });
+    }
+    if (requestUrl === finalRedirect) return new Response('segment bytes');
+    throw new Error('unexpected redirect hop ' + requestUrl);
+  }, [], ['cdn-a.edge-example.net'], true);
+  assert.equal(dynamicChain.response.status, 200);
+  assert.equal(dynamicChain.url, finalRedirect);
+  assert.deepEqual(dynamicChainCalls, [
+    signedTarget, 'https://cdn-b.edge-example.org/hls/stage-2.ts?sig=2', secondRedirect, finalRedirect,
+  ], 'Every safe public HTTPS host in the signed redirect chain is manually followed');
+
   dynamicCalls = 0;
   const privateRedirect = await safeFetch.fetchAllowed('https://cdn-a.edge-example.net/master.m3u8', {}, 1000,
-    async () => { dynamicCalls++; return new Response(null, { status: 302, headers: { location: 'https://169.254.169.254/latest/meta-data' } }); },
-    [], ['cdn-a.edge-example.net'], true);
+    async input => {
+      dynamicCalls++;
+      return new Response(null, { status: 302, headers: { location: String(input).includes('cdn-a')
+        ? 'https://cdn-b.edge-example.org/continue' : 'https://169.254.169.254/latest/meta-data' } });
+    }, [], ['cdn-a.edge-example.net'], true);
   assert.equal(privateRedirect.forbidden, true);
-  assert.equal(dynamicCalls, 1, 'Private redirect targets are rejected before a request is made');
+  assert.equal(dynamicCalls, 2, 'An unsafe later redirect hop is rejected before its destination is fetched');
 
   const callerController = new AbortController();
   const aborted = safeFetch.fetchAllowed('https://mixdrop.co/slow', { signal: callerController.signal }, 1000,
@@ -216,6 +250,9 @@ test('Private relay authenticates resolve and only proxies signed, target-scoped
   const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';
   const master = 'https://fresh-edge.asset-example.net/hls/master.m3u8?token=live';
   const segment = 'https://chunk-cdn.asset-example.org/hls/segment-01.ts?token=segment';
+  const relayHop1 = 'https://relay-cdn-1.asset-example.com/hls/segment-01.ts?token=hop1';
+  const relayHop2 = 'https://relay-cdn-2.edge-example.net/hls/segment-01.ts?token=hop2';
+  const relayHop3 = 'https://relay-cdn-3.edge-example.org/hls/segment-01.ts?token=hop3';
   const upstream = [];
   try {
     globalThis.fetch = async (input, options = {}) => {
@@ -225,7 +262,10 @@ test('Private relay authenticates resolve and only proxies signed, target-scoped
       if (url === master) return new Response(`#EXTM3U\n#EXTINF:6,\n${segment}\n#EXT-X-ENDLIST\n`, {
         headers: { 'content-type': 'application/vnd.apple.mpegurl' },
       });
-      if (url === segment) return new Response(new Uint8Array([1, 2, 3, 4]), { status: 206, headers: {
+      if (url === segment) return new Response(null, { status: 302, headers: { location: relayHop1 } });
+      if (url === relayHop1) return new Response(null, { status: 307, headers: { location: relayHop2 } });
+      if (url === relayHop2) return new Response(null, { status: 302, headers: { location: relayHop3 } });
+      if (url === relayHop3) return new Response(new Uint8Array([1, 2, 3, 4]), { status: 206, headers: {
         'content-type': 'video/mp2t', 'content-range': 'bytes 0-3/100', 'accept-ranges': 'bytes',
       } });
       throw new Error('unexpected relay upstream ' + new URL(url).hostname);
@@ -281,6 +321,8 @@ test('Private relay authenticates resolve and only proxies signed, target-scoped
     assert.equal(mediaRequest.headers.get('range'), 'bytes=0-3');
     assert.equal(mediaRequest.headers.get('referer'), 'https://uqload.vc/');
     assert.equal(mediaRequest.redirect, 'manual');
+    assert.deepEqual(upstream.filter(item => [segment, relayHop1, relayHop2, relayHop3].includes(item.url)).map(item => item.url),
+      [segment, relayHop1, relayHop2, relayHop3], 'Signed Relay media tickets follow every safe public CDN redirect hop');
 
     const openProxy = await relayHandler.handleRelayRequest(
       new Request(`${origin}/relay/v1/media?u=${encodedEmbed}`), secret,
