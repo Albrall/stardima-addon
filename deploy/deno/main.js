@@ -2,7 +2,7 @@
 // Catalog and normal metadata remain on Cloudflare. Relay tickets are scoped and
 // short-lived; the shared secret is only read from the Deno Deploy environment.
 import worker from '../worker-addon.js';
-import relay from './relay-addon.js';
+import relay from '../relay-addon.js';
 
 const PORT = Number(Deno.env.get('PORT') || 8000);
 
