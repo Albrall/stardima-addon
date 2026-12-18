@@ -1,6 +1,6 @@
 // Private media relay used by the Cloudflare add-on for sources blocked at its edge.
 // Public media routes require short-lived HMAC tickets scoped to one embed or URL.
-const { resolveHost, unwrapEmbed, UA, mediaRequestHeaders } = require('./hosts');
+const { resolveHost, unwrapEmbed, UA, mediaRequestHeaders, isLulustreamHost } = require('./hosts');
 const { fetchAllowed, isPermittedHost, isSafePublicHttpsUrl, readResponseText } = require('./safe-fetch');
 
 const CORS = {
@@ -88,6 +88,16 @@ function isUqloadEmbed(value) {
       || /^(?:[a-z0-9-]+\.)*strema\.top$/.test(host);
   } catch (e) { return false; }
 }
+function isLulustreamEmbed(value) {
+  try {
+    const original = normalizeTarget(value);
+    const inner = normalizeTarget(unwrapEmbed(original));
+    if (!original || !inner || !isPermittedHost(original) || !isPermittedHost(inner)) return false;
+    if (new URL(original).protocol !== 'https:' || new URL(inner).protocol !== 'https:') return false;
+    return isLulustreamHost(inner);
+  } catch (e) { return false; }
+}
+function isRelayEmbed(value) { return isUqloadEmbed(value) || isLulustreamEmbed(value); }
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: {
     'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS,
@@ -174,12 +184,12 @@ async function fetchMedia(target, referer, request, secret, relayOrigin, forcedT
   });
 }
 async function resolveEmbed(embed, request, secret, relayOrigin) {
-  if (!isUqloadEmbed(embed)) return text('forbidden embed', 403);
+  if (!isRelayEmbed(embed)) return text('forbidden embed', 403);
   const resolved = await resolveHost(embed);
   if (!resolved || !['hls', 'mp4'].includes(resolved.type) || !isSafePublicHttpsUrl(resolved.url)
       || /\/taunt\/promo\//i.test(resolved.url)) {
     if (resolved && resolved.url) console.warn('[relay] rejected resolved media host', safeHost(resolved.url));
-    return text('no playable Uqload media found', 404);
+    return text('no playable source media found', 404);
   }
   if (resolved.type === 'mp4') {
     const ticket = await issueTicket({ kind: 'relay-media', target: resolved.url, referer: resolved.referer || '' }, secret);
@@ -229,7 +239,7 @@ async function handleRelayRequest(request, secret, configuredOrigin = '') {
 
   if (path === '/relay/v1/embed') {
     const claims = await verifyTicket(url.searchParams.get('t'), secret, 'relay-embed');
-    if (!claims || typeof claims.embed !== 'string' || !isUqloadEmbed(claims.embed)) return text('invalid embed ticket', 403);
+    if (!claims || typeof claims.embed !== 'string' || !isRelayEmbed(claims.embed)) return text('invalid embed ticket', 403);
     try { return await resolveEmbed(claims.embed, request, secret, relayOrigin); }
     catch (error) {
       console.error('[relay/embed] failed', { host: safeHost(claims.embed), error: safeErrorName(error) });
@@ -255,4 +265,4 @@ async function handleRelayRequest(request, secret, configuredOrigin = '') {
   return text('not found', 404);
 }
 
-module.exports = { handleRelayRequest, isUqloadEmbed, verifyTicket, issueTicket, rewritePlaylist };
+module.exports = { handleRelayRequest, isUqloadEmbed, isLulustreamEmbed, isRelayEmbed, verifyTicket, issueTicket, rewritePlaylist };

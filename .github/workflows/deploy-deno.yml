@@ -84,3 +84,44 @@ jobs:
           name: deno-relay-playback-report
           path: playback-smoke-report.json
           if-no-files-found: warn
+
+      - name: Add redacted playback report to job summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ ! -s playback-smoke-report.json ]]; then
+            printf '### Live playback report (redacted)\n\nNo playback report was produced.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          node --input-type=module <<'NODE' >> "$GITHUB_STEP_SUMMARY"
+          import { readFileSync } from 'node:fs';
+          const report = JSON.parse(readFileSync('playback-smoke-report.json', 'utf8'));
+          const target = report.targetEpisode || {};
+          const dynamic = report.dynamicCdnSample || {};
+          const luluSources = (target.sources || []).filter(source => source.name === 'Lulustream').map(source => ({
+            transport: ['deno-relay', 'cloudflare-proxy', 'direct-media'].includes(source.transport) ? source.transport : 'unknown',
+            ok: source.ok === true,
+            playlistStatus: Number.isInteger(source.playlistStatus) ? source.playlistStatus : null,
+            segmentStatus: Number.isInteger(source.segmentStatus) ? source.segmentStatus : null,
+            segmentBytes: Number.isInteger(source.segmentBytes) ? source.segmentBytes : null,
+            route: ['/relay/v1/embed', '/relay/v1/media'].includes(source.playlistRoute) ? source.playlistRoute : null,
+          }));
+          const summary = {
+            ok: report.ok === true,
+            targetMetadataOk: target.metadataIdentityOk === true,
+            lulustreamOk: target.lulustreamOk === true,
+            luluSources,
+            uqload: {
+              ok: dynamic.ok === true,
+              requestedRoute: ['direct-relay', 'worker-proxy'].includes(dynamic.requestedRoute) ? dynamic.requestedRoute : null,
+              playlistStatus: Number.isInteger(dynamic.embedPlaylistStatus) ? dynamic.embedPlaylistStatus : null,
+              playlistBytes: Number.isInteger(dynamic.embedPlaylistBytes) ? dynamic.embedPlaylistBytes : null,
+              segmentStatus: Number.isInteger(dynamic.segmentStatus) ? dynamic.segmentStatus : null,
+              segmentBytes: Number.isInteger(dynamic.segmentBytes) ? dynamic.segmentBytes : null,
+              segmentFormat: ['mpeg-ts', 'iso-bmff'].includes(dynamic.segmentFormat) ? dynamic.segmentFormat : null,
+            },
+          };
+          console.log('### Live playback report (redacted)\n\n```json');
+          console.log(JSON.stringify(summary, null, 2));
+          console.log('```');
+          NODE

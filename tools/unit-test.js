@@ -331,6 +331,66 @@ test('Private relay authenticates resolve and only proxies signed, target-scoped
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('Private Relay handles Lulustream HLS and follows safe CDN redirects for playlist and segment', async () => {
+  const originalFetch = globalThis.fetch;
+  const secret = 'lulustream-relay-test-secret-with-more-than-32-bytes';
+  const origin = 'https://relay.example.com';
+  const embed = 'https://lulustream.com/e/qzo743fgg29c';
+  const player = 'https://luplaylu.com/e/qzo743fgg29c';
+  const master = 'https://ab12.tnmr.org/hls/master.m3u8?sig=fixture';
+  const finalMaster = 'https://master-edge.rotated.example.net/hls/final.m3u8?sig=rotated';
+  const segment = 'https://ab12.tnmr.org/hls/segment-00001.ts?sig=fixture';
+  const redirectedSegment = 'https://segment-edge.rotated.example.org/hls/segment-00001.ts?sig=rotated';
+  const upstream = [];
+  try {
+    assert.equal(relayHandler.isLulustreamEmbed(embed), true);
+    assert.equal(relayHandler.isRelayEmbed(embed), true);
+    assert.equal(relayHandler.isRelayEmbed('https://lulustream.com.attacker.example/e/1'), false);
+    globalThis.fetch = async (input, options = {}) => {
+      const url = String(input);
+      upstream.push({ url, headers: options.headers, redirect: options.redirect });
+      if (url === player) return new Response(`<script>file="${master}"</script>`);
+      if (url === master) return new Response(null, { status: 302, headers: { location: finalMaster } });
+      if (url === finalMaster) return new Response(
+        `#EXTM3U
+#EXTINF:6.0,
+${segment}
+#EXT-X-ENDLIST
+`,
+        { headers: { 'content-type': 'application/vnd.apple.mpegurl' } },
+      );
+      if (url === segment) return new Response(null, { status: 307, headers: { location: redirectedSegment } });
+      if (url === redirectedSegment) return new Response(new Uint8Array([1, 2, 3, 4]), { status: 206, headers: {
+        'content-type': 'video/mp2t', 'content-range': 'bytes 0-3/100', 'accept-ranges': 'bytes',
+      } });
+      throw new Error('unexpected Lulustream relay upstream ' + new URL(url).hostname);
+    };
+
+    const ticket = await relayHandler.issueTicket({ kind: 'relay-embed', embed }, secret);
+    const response = await relayHandler.handleRelayRequest(
+      new Request(`${origin}/relay/v1/embed?t=${encodeURIComponent(ticket)}`), secret, origin,
+    );
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type') || '', /mpegurl/i);
+    const playlist = await response.text();
+    const mediaUrl = playlist.split(/\r?\n/).find(line => line.startsWith(`${origin}/relay/v1/media?t=`));
+    assert.ok(mediaUrl, 'Lulustream HLS segments are rewritten to signed Relay routes');
+
+    const media = await relayHandler.handleRelayRequest(new Request(mediaUrl, {
+      headers: { Range: 'bytes=0-3' },
+    }), secret, origin);
+    assert.equal(media.status, 206);
+    assert.equal(media.headers.get('content-range'), 'bytes 0-3/100');
+    assert.deepEqual(Array.from(new Uint8Array(await media.arrayBuffer())), [1, 2, 3, 4]);
+    assert.deepEqual(upstream.map(row => row.url), [player, master, finalMaster, segment, redirectedSegment]);
+    for (const row of upstream) {
+      assert.equal(row.headers.get('referer'), 'https://lulustream.com/');
+      assert.equal(row.headers.get('origin'), 'https://lulustream.com');
+      assert.equal(row.redirect, 'manual');
+    }
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('Uqload prefers its full HLS source when the embed also contains a promo URL', async () => {
   const originalFetch = globalThis.fetch;
   const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';

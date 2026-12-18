@@ -164,7 +164,7 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
   if (noFamily) index.families = {};
   const context = vm.createContext({
     module: { exports: {} }, Date, URL, Request, Response, Headers, AbortSignal, AbortController,
-    structuredClone, setTimeout, clearTimeout, TextEncoder, TextDecoder, btoa, atob, console,
+    structuredClone, setTimeout, clearTimeout, TextEncoder, TextDecoder, btoa, atob, crypto: globalThis.crypto, console,
     require(name) {
       if (name === './lib/async-tools') return asyncTools;
       if (name === './lib/safe-fetch') return {
@@ -190,7 +190,9 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
           if (status === 'pending') return { servers: [], pending: 1 };
           const embedUrl = /uqload/i.test(serverName)
             ? 'https://uqload.vc/embed-' + ep + '.html'
-            : 'https://host.example.net/' + ep;
+            : /lulustream|luplaylu/i.test(serverName)
+              ? 'https://lulustream.com/e/' + ep
+              : 'https://host.example.net/' + ep;
           return { servers: [{ name: serverName, embedUrl }] };
         },
         orderServers: async list => list, serverHealth: () => serverHealthValue,
@@ -214,8 +216,8 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
   const source = fs.readFileSync(new URL('../src/worker-router.js', import.meta.url), 'utf8')
     .replace('/*__INDEX__*/{}', JSON.stringify(index));
   vm.runInContext(source, context);
-  const request = async path => {
-    const response = await context.module.exports.fetch(new Request('https://addon.example' + path), {}, { waitUntil() {} });
+  const request = async (path, env = {}) => {
+    const response = await context.module.exports.fetch(new Request('https://addon.example' + path), env, { waitUntil() {} });
     assert.equal(response.status, 200, await response.clone().text());
     return response.json();
   };
@@ -298,6 +300,29 @@ test('Verified Lulustream media is emitted as an in-app URL, not flagged as dead
   assert.ok(cloud, 'An in-app cloud fallback remains available after the direct option');
   assert.match(cloud.url, /^https:\/\/addon\.example\/proxy\/embed\.m3u8\?/);
   assert.ok(lulu.indexOf(direct) < lulu.indexOf(cloud));
+});
+
+test('Configured Deno Relay adds a signed Lulustream fallback ahead of the Cloudflare proxy when probes fail', async () => {
+  const { request } = routerFixture({ serverName: 'Lulustream', serverHealthValue: 'bad' });
+  const secret = 'integration-test-shared-secret-with-more-than-32-bytes';
+  const result = await request('/stream/series/stardima:show:101.json', {
+    STARDIMA_PROXY_SECRET: secret,
+    STARDIMA_RELAY_URL: 'https://relay.example.com',
+  });
+  const lulu = result.streams.filter(stream => /lulustream/i.test(stream.name || ''));
+  const relay = lulu[0];
+  assert.ok(relay && relay.name.includes('Relay'));
+  const url = new URL(relay.url);
+  assert.equal(url.origin, 'https://relay.example.com');
+  assert.equal(url.pathname, '/relay/v1/embed');
+  const ticket = url.searchParams.get('t');
+  assert.ok(ticket);
+  const claims = JSON.parse(Buffer.from(ticket.split('.')[0], 'base64url').toString('utf8'));
+  assert.equal(claims.kind, 'relay-embed');
+  assert.equal(claims.embed, 'https://lulustream.com/e/101');
+  assert.ok(!ticket.includes(secret), 'The shared secret never appears in the ticket URL');
+  assert.ok(lulu.some(stream => /^https:\/\/addon\.example\/proxy\/embed\.m3u8\?/.test(stream.url)),
+    'Keep the existing Cloudflare path as a fallback after the Deno Relay option');
 });
 
 test('Lulustream stays an in-app HLS URL when probing cannot verify encrypted media bytes', async () => {
