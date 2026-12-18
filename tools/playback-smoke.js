@@ -7,7 +7,7 @@ import { createDecipheriv } from 'node:crypto';
 const require = createRequire(import.meta.url);
 const { probeMedia } = require('../src/lib/media-probe.js');
 const { ALLOWED_TARGET_DOMAINS, isSafePublicHttpsUrl, fetchAllowed } = require('../src/lib/safe-fetch.js');
-const { UA, mediaRequestHeaders } = require('../src/lib/hosts.js');
+const { UA, mediaRequestHeaders, unwrapEmbed } = require('../src/lib/hosts.js');
 const base = (process.env.ADDON_URL || '').replace(/\/$/, '');
 if (!/^https?:\/\//.test(base)) throw new Error('Set ADDON_URL to the instance being validated');
 // Dima direct-media URLs use this CDN rather than the Worker proxy's allowlist.
@@ -16,7 +16,7 @@ const addonOrigin = new URL(base).origin;
 const relayUrl = process.env.STARDIMA_RELAY_URL ? new URL(process.env.STARDIMA_RELAY_URL) : null;
 const allowedHosts = [...new Set([new URL(base).hostname, ...(relayUrl ? [relayUrl.hostname] : []), ...ALLOWED_TARGET_DOMAINS, 'site.word.tn'])];
 const relayOnly = process.env.RELAY_PLAYBACK_ONLY === '1';
-const report = { checkedAt: new Date().toISOString(), addon: base, mode: relayOnly ? 'relay-acceptance' : 'full-playback', samples: [], targetEpisode: null, dynamicCdnSample: null, limitations: [
+const report = { checkedAt: new Date().toISOString(), addon: base, mode: relayOnly ? 'relay-acceptance' : 'full-playback', workerRelayConfigured: null, samples: [], targetEpisode: null, dynamicCdnSample: null, limitations: [
   'Media bytes and byte seeking only; no Nuvio device/decoder playback test.',
   'The target series/season/episode metadata is checked, but media bytes do not prove the underlying video or dub matches that metadata.',
   'A passing proxyHeaders contract check does not establish that Nuvio applies Referer/Origin to every HLS segment; validate on the target Nuvio version/device.',
@@ -145,18 +145,54 @@ function sanitizeDiagnostic(value) {
     .replace(/\b[A-Za-z0-9_-]{48,}\b/g, '[redacted]')
     .replace(/\s+/g, ' ').trim().slice(0, 180);
 }
+function summarizeEmbedHosts(embedUrl) {
+  try {
+    const outerHost = new URL(embedUrl).hostname.toLowerCase();
+    const innerHost = new URL(unwrapEmbed(embedUrl)).hostname.toLowerCase();
+    return {
+      outerHost, innerHost,
+      innerMatchesUqloadRelay: /^(?:[a-z0-9-]+\.)*uqload\.(?:to|co|io|ws|vc|is|com)$/.test(innerHost)
+        || /^(?:[a-z0-9-]+\.)*strema\.top$/.test(innerHost),
+    };
+  } catch { return null; }
+}
+function summarizePlaybackRoute(pathname) {
+  return ['/relay/v1/embed', '/relay/v1/media', '/proxy/embed', '/proxy/embed.m3u8', '/proxy'].includes(pathname)
+    ? pathname : 'other';
+}
+function classifyPlaybackResponse(detail) {
+  const text = String(detail || '').toLowerCase();
+  if (/wrong relay origin/.test(text)) return 'relay-origin-mismatch';
+  if (/invalid relay origin/.test(text)) return 'relay-origin-invalid';
+  if (/relay not configured/.test(text)) return 'relay-not-configured';
+  if (/no playable source media found/.test(text)) return 'no-playable-source';
+  if (/invalid (?:embed|media) ticket|invalid embed ticket/.test(text)) return 'invalid-ticket';
+  if (/forbidden (?:embed|media|redirect|resolved)/.test(text)) return 'target-rejected';
+  if (/could not resolve a working stream edge/.test(text)) return 'worker-resolution-failed';
+  if (/relay resolution failed/.test(text)) return 'relay-resolution-failed';
+  if (/upstream \d{3}/.test(text)) return 'upstream-error';
+  if (/not found/.test(text)) return 'route-not-found';
+  return text ? 'other' : 'empty';
+}
 
 async function fetchBytes(url, headers, limit, timeoutMs, range) {
   const target = safeMediaUrl(url);
   const requestHeaders = { ...headers };
   if (range) requestHeaders.Range = range;
   const signal = AbortSignal.timeout(timeoutMs);
-  let response, finalUrl = target;
+  let response, finalUrl = target, redirectSummary = null;
   if (new URL(target).origin === addonOrigin) {
     response = await fetch(target, { signal, headers: requestHeaders, redirect: 'manual' });
     const location = response.headers.get('location');
     if (response.status >= 300 && response.status < 400 && location) {
-      const next = safeMediaUrl(new URL(location, target).href);
+      const nextUrl = new URL(location, target);
+      const next = safeMediaUrl(nextUrl.href);
+      redirectSummary = {
+        status: response.status,
+        destination: relayUrl && nextUrl.origin === relayUrl.origin ? 'configured-relay'
+          : nextUrl.origin === addonOrigin ? 'addon' : 'other',
+        route: relayUrl && nextUrl.origin === relayUrl.origin ? summarizePlaybackRoute(nextUrl.pathname) : 'other',
+      };
       await response.body?.cancel().catch(() => {});
       const hostname = new URL(next).hostname;
       const fetched = await fetchAllowed(next, { signal, headers: requestHeaders }, timeoutMs, fetch, [], [hostname], true);
@@ -176,15 +212,26 @@ async function fetchBytes(url, headers, limit, timeoutMs, range) {
   if (!response.ok) {
     let detail = '';
     try { detail = sanitizeDiagnostic(new TextDecoder().decode(await readWithLimit(response.clone(), 1024))); } catch {}
-    throw new Error(`Media request HTTP ${response.status}${detail ? ': ' + detail : ''}`);
+    const error = new Error(`Media request HTTP ${response.status}${detail ? ': ' + detail : ''}`);
+    const final = new URL(finalUrl);
+    error.playbackDiagnostic = {
+      status: response.status,
+      origin: final.origin === addonOrigin ? 'addon'
+        : relayUrl && final.origin === relayUrl.origin ? 'configured-relay' : 'other',
+      path: summarizePlaybackRoute(final.pathname),
+      responseClass: classifyPlaybackResponse(detail),
+      redirect: redirectSummary,
+    };
+    throw error;
   }
-  return { response, bytes: await readWithLimit(response, limit), url: finalUrl };
+  return { response, bytes: await readWithLimit(response, limit), url: finalUrl, redirect: redirectSummary };
 }
 
 async function loadMediaPlaylist(url, headers) {
-  let current = url;
+  let current = url, initialRedirect = null;
   for (let depth = 0; depth < 4; depth++) {
-    const { response, bytes, url } = await fetchBytes(current, headers, 2 * 1024 * 1024, 25000);
+    const { response, bytes, url, redirect } = await fetchBytes(current, headers, 2 * 1024 * 1024, 25000);
+    if (depth === 0) initialRedirect = redirect;
     const effectiveUrl = url || response.url || current;
     const parsed = parsePlaylist(new TextDecoder().decode(bytes));
     if (parsed.kind === 'master') {
@@ -192,7 +239,8 @@ async function loadMediaPlaylist(url, headers) {
       current = new URL(variant.uri, effectiveUrl).href;
       continue;
     }
-    return { playlist: parsed, url: effectiveUrl, status: response.status, contentType: response.headers.get('content-type') || '' };
+    return { playlist: parsed, url: effectiveUrl, status: response.status,
+      contentType: response.headers.get('content-type') || '', redirect: initialRedirect };
   }
   throw new Error('Too many nested HLS variant playlists');
 }
@@ -286,6 +334,11 @@ async function checkTargetEpisode() {
           }
         };
         source.playlistRoute = luluRelay ? loadedUrl.pathname : undefined;
+        source.responseStatus = loaded.status;
+        source.responseOrigin = loadedUrl.origin === addonOrigin ? 'addon'
+          : relayUrl && loadedUrl.origin === relayUrl.origin ? 'configured-relay' : 'other';
+        source.responsePath = summarizePlaybackRoute(loadedUrl.pathname);
+        source.workerRedirect = loaded.redirect;
         const playlist = loaded.playlist;
         source.playlistStatus = loaded.status;
         source.playlistContentType = loaded.contentType;
@@ -293,6 +346,7 @@ async function checkTargetEpisode() {
         source.segmentCount = playlist.segments.length;
         source.endList = playlist.endList;
         source.encrypted = !!playlist.keyUri;
+        if (!playlist.endList) throw new Error('Lulustream playlist is incomplete: missing #EXT-X-ENDLIST');
         if (playlist.duration < 1200 || playlist.duration > 1500) throw new Error('Episode playlist duration is outside the expected 20–25 minute range');
 
         if (playlist.mapUri) {
@@ -348,7 +402,17 @@ async function checkTargetEpisode() {
         if (!source.mediaFormat) throw new Error('First segment did not contain recognizable MPEG-TS or ISO-BMFF media bytes');
         source.ok = true;
         break;
-      } catch (error) { source.error = sanitizeDiagnostic(error.message); }
+      } catch (error) {
+        source.error = sanitizeDiagnostic(error.message);
+        const diagnostic = error.playbackDiagnostic;
+        if (diagnostic) {
+          source.responseStatus = diagnostic.status;
+          source.responseOrigin = diagnostic.origin;
+          source.responsePath = diagnostic.path;
+          source.responseClass = diagnostic.responseClass;
+          source.workerRedirect = diagnostic.redirect;
+        }
+      }
     }
     row.lulustreamOk = row.sources.some(source => /lulustream|luplaylu/i.test(source.name || '') && source.ok);
     row.ok = row.lulustreamOk;
@@ -359,7 +423,8 @@ async function checkTargetEpisode() {
 }
 async function checkDynamicCdnSample() {
   const id = 'stardima:6b1d761cd81c5:107729';
-  const row = { id, ok: false, expectedPlaylistRoute: '/relay/v1/embed', expectedSegmentRoute: '/relay/v1/media' };
+  const row = { id, ok: false, expectedPlaylistRoute: '/relay/v1/embed', expectedSegmentRoute: '/relay/v1/media',
+    workerRelayConfigured: report.workerRelayConfigured };
   report.dynamicCdnSample = row;
   try {
     const { data } = await get('/stream/series/' + encodeURIComponent(id) + '.json');
@@ -375,16 +440,26 @@ async function checkDynamicCdnSample() {
     const candidate = uqloadRows.find(stream => classifyCandidate(stream) === 'direct-relay')
       || uqloadRows.find(stream => classifyCandidate(stream) === 'worker-proxy');
     row.uqloadStreamRows = uqloadRows.length;
+    row.relayCandidateCount = uqloadRows.filter(stream => classifyCandidate(stream) === 'direct-relay').length;
+    row.workerProxyCandidateCount = uqloadRows.filter(stream => classifyCandidate(stream) === 'worker-proxy').length;
     row.relayCandidateRoutes = uqloadRows.slice(0, 6).map(stream => {
       try {
         const url = new URL(stream.url, base);
-        return { route: url.pathname, origin: relayUrl && url.origin === relayUrl.origin
+        return { route: summarizePlaybackRoute(url.pathname), origin: relayUrl && url.origin === relayUrl.origin
           ? 'configured-relay' : url.origin === addonOrigin ? 'addon' : 'other' };
-      } catch { return { route: 'invalid', origin: 'other' }; }
+      } catch { return { route: 'other', origin: 'other' }; }
     });
     if (!candidate) throw new Error('No Uqload Relay embed or Worker proxy stream was returned for GT1');
     row.sourceName = candidate.name || 'unnamed';
     row.requestedRoute = classifyCandidate(candidate);
+    if (row.requestedRoute === 'worker-proxy') {
+      try {
+        const proxyUrl = new URL(candidate.url, base);
+        row.workerProxyMode = proxyUrl.searchParams.get('cf') === '1' ? 'cloudflare-only' : 'relay-aware';
+        const encodedEmbed = proxyUrl.searchParams.get('u');
+        if (encodedEmbed) row.embedHosts = summarizeEmbedHosts(Buffer.from(encodedEmbed, 'base64url').toString('utf8'));
+      } catch { /* diagnostics intentionally keep hostnames only */ }
+    }
     const relayOrigin = relayUrl && relayUrl.origin;
     if (!relayOrigin) throw new Error('Configured STARDIMA_RELAY_URL is required for GT1 Relay verification');
     row.relayOrigin = relayOrigin;
@@ -402,9 +477,27 @@ async function checkDynamicCdnSample() {
           : requestUrl.origin === addonOrigin && /^\/proxy\/embed(?:\.m3u8)?$/.test(requestRoute))
         : requestUrl.origin === relayOrigin && requestRoute === '/relay/v1/media';
       if (!validRequestRoute) throw new Error('GT1 HLS playlist escaped the configured Relay routes');
-      const fetched = await fetchBytes(current, headers, 1024 * 1024, 25000);
+      let fetched;
+      try { fetched = await fetchBytes(current, headers, 1024 * 1024, 25000); }
+      catch (error) {
+        if (depth === 0 && error.playbackDiagnostic) {
+          row.responseStatus = error.playbackDiagnostic.status;
+          row.responseOrigin = error.playbackDiagnostic.origin;
+          row.responsePath = error.playbackDiagnostic.path;
+          row.responseClass = error.playbackDiagnostic.responseClass;
+          row.workerRedirect = error.playbackDiagnostic.redirect;
+        }
+        throw error;
+      }
       const effectiveUrl = fetched.url || fetched.response.url || current;
+      if (depth === 0) row.workerRedirect = fetched.redirect;
       const effective = new URL(effectiveUrl);
+      if (depth === 0) {
+        row.responseStatus = fetched.response.status;
+        row.responseOrigin = effective.origin === addonOrigin ? 'addon'
+          : effective.origin === relayOrigin ? 'configured-relay' : 'other';
+        row.responsePath = summarizePlaybackRoute(effective.pathname);
+      }
       const expectedResponseRoute = depth === 0 ? '/relay/v1/embed' : '/relay/v1/media';
       if (effective.origin !== relayOrigin || effective.pathname !== expectedResponseRoute) {
         throw new Error('GT1 playlist response did not finish on the configured Relay route');
@@ -515,6 +608,10 @@ async function check(id, source) {
 }
 try {
   if (relayOnly && !relayUrl) throw new Error('Set STARDIMA_RELAY_URL to the configured Deno Relay origin');
+  if (relayOnly) {
+    const { data: health } = await get('/health');
+    report.workerRelayConfigured = health.privateRelayConfigured === true;
+  }
   if (!relayOnly) {
     const { data: manifest } = await get('/manifest.json');
     if (!manifest.catalogs?.some(c => c.id === 'dimatoon')) throw new Error('Dima shelf missing');

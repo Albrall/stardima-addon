@@ -171,7 +171,7 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
         ...safeFetch,
         fetchAllowed: (target, opts, ms) => safeFetch.fetchAllowed(target, opts, ms, context.fetch || globalThis.fetch),
       };
-      if (name === './lib/stardima') return { ...stardima, BASE: 'https://source.example', getSeriesMeta: async slug => {
+      if (name === './lib/stardima') return { ...stardima, BASE: 'https://source.example', getJson: async () => ({ videos: [] }), getSeriesMeta: async slug => {
         metaCalls++; await delay(5);
         if (emptyFirst && metaCalls === 1) return { name: 'مسلسل الاختبار', videos: [] };
         return { name: 'مسلسل الاختبار', type: 'series', videos: [1, 2].map(n => ({
@@ -216,13 +216,31 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
   const source = fs.readFileSync(new URL('../src/worker-router.js', import.meta.url), 'utf8')
     .replace('/*__INDEX__*/{}', JSON.stringify(index));
   vm.runInContext(source, context);
+  const fetchResponse = async (path, env = {}) => context.module.exports.fetch(
+    new Request('https://addon.example' + path), env, { waitUntil() {} },
+  );
   const request = async (path, env = {}) => {
-    const response = await context.module.exports.fetch(new Request('https://addon.example' + path), env, { waitUntil() {} });
+    const response = await fetchResponse(path, env);
     assert.equal(response.status, 200, await response.clone().text());
     return response.json();
   };
-  return { request, stats: () => ({ metaCalls, serverCalls, peak }) };
+  return { request, fetchResponse, stats: () => ({ metaCalls, serverCalls, peak }) };
 }
+
+test('Health reports private Relay configuration as a boolean without exposing the secret', async () => {
+  const { request, fetchResponse } = routerFixture();
+  const secret = 'health-check-relay-secret-with-more-than-32-bytes';
+  const configuredResponse = await fetchResponse('/health', {
+    STARDIMA_PROXY_SECRET: secret,
+    STARDIMA_RELAY_URL: 'https://relay.example.com',
+  });
+  assert.equal(configuredResponse.headers.get('cache-control'), 'no-store');
+  const configured = await configuredResponse.json();
+  assert.equal(configured.privateRelayConfigured, true);
+  assert.ok(!JSON.stringify(configured).includes(secret));
+  const disabled = await request('/health', { STARDIMA_RELAY_URL: 'https://relay.example.com' });
+  assert.equal(disabled.privateRelayConfigured, false);
+});
 
 test('Full stream route puts direct Stardima links first, keeps cloud fallbacks, and appends eligible Dima backup', async () => {
   const { request, stats } = routerFixture();
@@ -363,6 +381,31 @@ test('Unverified Uqload offers a header-bearing direct URL before its external f
     assert.ok(direct.every(stream => result.streams.indexOf(stream) < dima));
     assert.ok(cloud.every(stream => /^https:\/\/addon\.example\/proxy\/embed\?/.test(stream.url)));
     assert.ok(cloud.every(stream => result.streams.indexOf(stream) < dima), 'Dima follows Stardima cloud fallbacks too');
+  }
+});
+
+test('Configured Uqload Relay is exposed even when edge health is good, with an independent Cloudflare-only fallback', async () => {
+  const { request } = routerFixture({ serverName: 'Uqload', serverHealthValue: 'ok' });
+  const secret = 'healthy-edge-relay-secret-with-more-than-32-bytes';
+  const result = await request('/stream/series/stardima:show:101.json', {
+    STARDIMA_PROXY_SECRET: secret,
+    STARDIMA_RELAY_URL: 'https://relay.example.net',
+  });
+  const uqload = result.streams.filter(stream => /uqload/i.test(stream.name || ''));
+  const relayRows = uqload.filter(stream => stream.url && new URL(stream.url).pathname === '/relay/v1/embed');
+  const cloudRows = uqload.filter(stream => {
+    if (!stream.url) return false;
+    const url = new URL(stream.url);
+    return url.origin === 'https://addon.example' && url.pathname === '/proxy/embed'
+      && url.searchParams.get('cf') === '1';
+  });
+  assert.equal(relayRows.length, 2, 'The signed Relay path is independent of the Worker probe result');
+  assert.equal(cloudRows.length, 2, 'Keep a Cloudflare-only fallback that does not redirect back to Relay');
+  for (const stream of relayRows) {
+    const claims = JSON.parse(Buffer.from(new URL(stream.url).searchParams.get('t').split('.')[0], 'base64url').toString());
+    assert.equal(claims.kind, 'relay-embed');
+    assert.match(claims.embed, /^https:\/\/uqload\.vc\/embed-(101|201)\.html$/);
+    assert.ok(!stream.url.includes(secret));
   }
 });
 
@@ -618,6 +661,14 @@ test('Cloudflare Worker and Deno Relay share tickets; Uqload resolve returns rea
     const location = redirect.headers.get('location');
     assert.ok(location && location.startsWith(relayOrigin + '/relay/v1/embed?t='));
     assert.ok(!location.includes(secret));
+
+    const cloudOnly = await worker.fetch(new Request(
+      `https://addon.example/proxy/embed.m3u8?u=${embed64}&cf=1`,
+    ), env, {});
+    assert.equal(cloudOnly.status, 200, 'cf=1 keeps the Cloudflare proxy available as an independent fallback');
+    const cloudPlaylist = await cloudOnly.text();
+    assert.match(cloudPlaylist, /https:\/\/addon\.example\/proxy\?u=/);
+    assert.ok(!cloudPlaylist.includes(relayOrigin + '/relay/v1/media'));
 
     const playlistResponse = await relayHandler.handleRelayRequest(new Request(location), secret);
     assert.equal(playlistResponse.status, 200);

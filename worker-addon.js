@@ -1517,6 +1517,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     const keys = [..._cache.keys()];
     return json({
       ok: !!site.v.ok, version: VERSION, mode: catalogMode(url), site: site.v,
+      privateRelayConfigured: !!relaySettings(env),
       index: { built: INDEX.built || null, series: (((INDEX.series || {}).items) || []).length, movies: (((INDEX.movies || {}).items) || []).length },
       caches: {
         total: keys.length,
@@ -2231,24 +2232,30 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         const isUqload = isUqloadServer(srv);
         const isLulustream = isLulustreamServer(srv);
         const health = serverHealth(srv);
-        // Lulustream's CDN can reject the Worker egress even when its embed
-        // resolves. Keep a signed Deno Relay fallback; its media handler follows
-        // only safe public HTTPS redirects and rewrites every HLS child resource.
-        if (isLulustream) {
-          const relayUrl = await relayEmbedUrl(srv.embedUrl, env);
-          if (relayUrl) {
-            rows.push({
-              name: srv.name + ' · سحابي Relay',
-              title: (t.label ? t.label + ' · ' : '') + 'بروكسي وسائط احتياطي خارج Cloudflare مع تحويلات CDN آمنة',
-              url: relayUrl,
-              behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
-            });
-          }
+        // Keep Relay links explicit for both hosts whenever the private service is
+        // configured. Uqload's probe can succeed at the Worker edge while its player
+        // route still returns 404, so health must not hide the Deno path.
+        const relayUrl = (isLulustream || isUqload) ? await relayEmbedUrl(srv.embedUrl, env) : null;
+        if (isLulustream && relayUrl) {
+          rows.push({
+            name: srv.name + ' · سحابي Relay',
+            title: (t.label ? t.label + ' · ' : '') + 'بروكسي وسائط احتياطي خارج Cloudflare مع تحويلات CDN آمنة',
+            url: relayUrl,
+            behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
+          });
+        }
+        if (isUqload && relayUrl) {
+          rows.push({
+            name: srv.name + (qh ? ' · ' + arabicNum(qh) + 'p' : '') + ' · Relay احتياطي',
+            title: (t.label ? t.label + ' · ' : '') + 'بروكسي وسائط مقيّد خارج Cloudflare مع رابط موقّع',
+            url: relayUrl,
+            behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
+          });
         }
         // Experimental no-proxy Uqload path: resolve a fresh player URL and hand it
         // to Nuvio with the provider's Referer. Some Workers fail the media probe even
         // when a client-side player can fetch the same URL. Never expose the known
-        // promo path, and keep the official embed as a fallback for this test.
+        // promo path; retain a Cloudflare-only row as an independent fallback.
         if (isUqload && health !== 'ok') {
           if (health === 'bad') failed.push(srv);
           const marks = qh ? ' · ' + arabicNum(qh) + 'p' : '';
@@ -2274,21 +2281,13 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
               },
             });
           }
-          const relayUrl = await relayEmbedUrl(srv.embedUrl, env);
-          if (relayUrl) {
-            rows.push({
-              name: srv.name + marks + ' · Relay احتياطي',
-              title: (t.label ? t.label + ' · ' : '') + 'بروكسي وسائط خارج Cloudflare مع رابط موقّع ومقيّد بالمصدر',
-              url: relayUrl,
-              behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
-            });
-          } else {
-            rows.push({
-              name: srv.name + marks + ' · سحابي',
-              title: (t.label ? t.label + ' · ' : '') + 'إعادة حل وقت التشغيل عبر Worker؛ مقيّد بالمضيف والتوقيع للـCDN الديناميكي',
-              url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
-              behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
-            });
+          rows.push({
+            name: srv.name + marks + ' · سحابي Cloudflare',
+            title: (t.label ? t.label + ' · ' : '') + 'خيار مستقل عبر Cloudflare فقط؛ يتجاوز Relay ويظل مقيّدًا بالمضيف والتوقيع',
+            url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}&cf=1`,
+            behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
+          });
+          if (!relayUrl) {
             rows.push({
               name: srv.name + marks + ' · فتح خارجي',
               title: (t.label ? t.label + ' · ' : '') + 'صفحة Uqload الأصلية كخيار أخير',
@@ -2297,7 +2296,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           }
           continue;
         }
-        if (health === 'bad') { failed.push(srv); continue; }
+        if (health === 'bad' && !isLulustream) { failed.push(srv); continue; }
         const edgeDead = !!DEAD_FROM_EDGE && health !== 'ok'
           && DEAD_FROM_EDGE.test((srv.name || '') + ' ' + (realUrl || ''));
         const bits = [];
@@ -2326,11 +2325,15 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
             },
           });
         }
-        // Kept as a clearly-labelled fallback for clients/hosts which ignore proxyHeaders.
+        // Keep a true Cloudflare-only alternative for Relay-supported hosts; the
+        // explicit flag prevents the Worker from redirecting it back to Deno.
+        const separateRelayFallback = isLulustream || isUqload;
         rows.push({
-          name: baseName + ' · سحابي',
-          title: baseTitle + ' · عبر السحابة (Cloudflare)',
-          url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
+          name: baseName + (separateRelayFallback ? ' · سحابي Cloudflare' : ' · سحابي'),
+          title: baseTitle + (separateRelayFallback
+            ? ' · خيار مستقل عبر Cloudflare فقط؛ يتجاوز Relay'
+            : ' · عبر السحابة (Cloudflare)'),
+          url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}${separateRelayFallback ? '&cf=1' : ''}`,
           behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
         });
         shownHere++;
@@ -2394,7 +2397,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       return textResponse('forbidden embed domain', 403);
     }
     const origin = url.origin;
-    const relayLocation = await relayEmbedUrl(embedUrl, env);
+    const cloudflareOnly = url.searchParams.get('cf') === '1';
+    const relayLocation = cloudflareOnly ? null : await relayEmbedUrl(embedUrl, env);
     if (relayLocation) return new Response(null, { status: 307, headers: {
       Location: relayLocation, 'Cache-Control': 'no-store', ...CORS_HEADERS,
     } });

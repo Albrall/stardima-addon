@@ -102,18 +102,63 @@ jobs:
             transport: ['deno-relay', 'cloudflare-proxy', 'direct-media'].includes(source.transport) ? source.transport : 'unknown',
             ok: source.ok === true,
             playlistStatus: Number.isInteger(source.playlistStatus) ? source.playlistStatus : null,
+            durationSeconds: Number.isFinite(source.durationSeconds) ? Math.round(source.durationSeconds) : null,
+            segmentCount: Number.isInteger(source.segmentCount) ? source.segmentCount : null,
+            endList: source.endList === true,
             segmentStatus: Number.isInteger(source.segmentStatus) ? source.segmentStatus : null,
             segmentBytes: Number.isInteger(source.segmentBytes) ? source.segmentBytes : null,
+            mediaFormat: ['mpeg-ts', 'iso-bmff'].includes(source.mediaFormat) ? source.mediaFormat : null,
             route: ['/relay/v1/embed', '/relay/v1/media'].includes(source.playlistRoute) ? source.playlistRoute : null,
+            responseStatus: Number.isInteger(source.responseStatus) ? source.responseStatus : null,
+            responseOrigin: ['addon', 'configured-relay', 'other'].includes(source.responseOrigin) ? source.responseOrigin : null,
+            responsePath: ['/relay/v1/embed', '/relay/v1/media', '/proxy/embed', '/proxy/embed.m3u8', '/proxy'].includes(source.responsePath)
+              ? source.responsePath : null,
+            responseClass: ['relay-origin-mismatch', 'relay-origin-invalid', 'relay-not-configured', 'no-playable-source',
+              'invalid-ticket', 'target-rejected', 'worker-resolution-failed', 'relay-resolution-failed',
+              'upstream-error', 'route-not-found', 'other', 'empty'].includes(source.responseClass)
+              ? source.responseClass : null,
+            workerRedirect: source.workerRedirect ? {
+              status: Number.isInteger(source.workerRedirect.status) ? source.workerRedirect.status : null,
+              destination: ['configured-relay', 'addon', 'other'].includes(source.workerRedirect.destination)
+                ? source.workerRedirect.destination : 'unknown',
+              route: ['/relay/v1/embed', '/relay/v1/media'].includes(source.workerRedirect.route)
+                ? source.workerRedirect.route : null,
+            } : null,
           }));
           const summary = {
             ok: report.ok === true,
+            workerRelayConfigured: typeof report.workerRelayConfigured === 'boolean' ? report.workerRelayConfigured : null,
             targetMetadataOk: target.metadataIdentityOk === true,
             lulustreamOk: target.lulustreamOk === true,
             luluSources,
             uqload: {
               ok: dynamic.ok === true,
               requestedRoute: ['direct-relay', 'worker-proxy'].includes(dynamic.requestedRoute) ? dynamic.requestedRoute : null,
+              workerProxyMode: ['cloudflare-only', 'relay-aware'].includes(dynamic.workerProxyMode) ? dynamic.workerProxyMode : null,
+              relayCandidateCount: Number.isInteger(dynamic.relayCandidateCount) ? dynamic.relayCandidateCount : null,
+              workerProxyCandidateCount: Number.isInteger(dynamic.workerProxyCandidateCount) ? dynamic.workerProxyCandidateCount : null,
+              candidateRoutes: (dynamic.relayCandidateRoutes || []).slice(0, 6).map(candidate => ({
+                route: ['/relay/v1/embed', '/relay/v1/media', '/proxy/embed', '/proxy/embed.m3u8', '/proxy'].includes(candidate.route)
+                  ? candidate.route : 'other',
+                origin: ['addon', 'configured-relay', 'other'].includes(candidate.origin) ? candidate.origin : 'other',
+              })),
+              embedHostRecognized: typeof dynamic.embedHosts?.innerMatchesUqloadRelay === 'boolean'
+                ? dynamic.embedHosts.innerMatchesUqloadRelay : null,
+              responseStatus: Number.isInteger(dynamic.responseStatus) ? dynamic.responseStatus : null,
+              responseOrigin: ['addon', 'configured-relay', 'other'].includes(dynamic.responseOrigin) ? dynamic.responseOrigin : null,
+              responsePath: ['/relay/v1/embed', '/relay/v1/media', '/proxy/embed', '/proxy/embed.m3u8', '/proxy'].includes(dynamic.responsePath)
+                ? dynamic.responsePath : null,
+              responseClass: ['relay-origin-mismatch', 'relay-origin-invalid', 'relay-not-configured', 'no-playable-source',
+                'invalid-ticket', 'target-rejected', 'worker-resolution-failed', 'relay-resolution-failed',
+                'upstream-error', 'route-not-found', 'other', 'empty'].includes(dynamic.responseClass)
+                ? dynamic.responseClass : null,
+              workerRedirect: dynamic.workerRedirect ? {
+                status: Number.isInteger(dynamic.workerRedirect.status) ? dynamic.workerRedirect.status : null,
+                destination: ['configured-relay', 'addon', 'other'].includes(dynamic.workerRedirect.destination)
+                  ? dynamic.workerRedirect.destination : 'unknown',
+                route: ['/relay/v1/embed', '/relay/v1/media'].includes(dynamic.workerRedirect.route)
+                  ? dynamic.workerRedirect.route : null,
+              } : null,
               playlistStatus: Number.isInteger(dynamic.embedPlaylistStatus) ? dynamic.embedPlaylistStatus : null,
               playlistBytes: Number.isInteger(dynamic.embedPlaylistBytes) ? dynamic.embedPlaylistBytes : null,
               segmentStatus: Number.isInteger(dynamic.segmentStatus) ? dynamic.segmentStatus : null,
