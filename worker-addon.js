@@ -3913,9 +3913,24 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
   } catch (e) { return { forbidden: true, url: String(target || '') }; }
   if (!isAllowedProxyUrl(current, extraAllowedDomains, extraAllowedHosts)) return { forbidden: true, url: current };
 
-  const permittedHop = (value, hop) => hop > 0 && allowSafePublicHttpsRedirects
-    ? isSafePublicHttpsUrl(value)
-    : isAllowedProxyUrl(value, extraAllowedDomains, extraAllowedHosts);
+  // Scoped dynamic media starts from a URL explicitly authorized by its caller
+  // (a signed target on raw media routes). CDN rotation may cross several
+  // previously unseen public HTTPS hosts. Record every safe redirect hop in this
+  // request-local allowlist, including a runtime-reported response.url that differs
+  // from the original target. The initial URL above remains strictly scope-checked;
+  // no later hop may use HTTP, credentials, ports, or private/local addresses.
+  const initialTarget = current;
+  const dynamicRedirectHosts = new Set((extraAllowedHosts || []).map(normalizeHostname));
+  const permittedHop = (value, hop) => {
+    const initialRequest = hop === 0 && value === initialTarget;
+    if (!allowSafePublicHttpsRedirects || initialRequest) {
+      return isAllowedProxyUrl(value, extraAllowedDomains, [...dynamicRedirectHosts, ...(extraAllowedHosts || [])]);
+    }
+    if (!isSafePublicHttpsUrl(value)) return false;
+    try { dynamicRedirectHosts.add(normalizeHostname(new URL(value).hostname)); }
+    catch (e) { return false; }
+    return isAllowedProxyUrl(value, extraAllowedDomains, [...dynamicRedirectHosts, ...(extraAllowedHosts || [])]);
+  };
   const seen = new Set();
   const deadline = Date.now() + Math.max(1, Number(ms) || 15000);
   const { method: requestedMethod, body: initialBody, headers: requestHeaders, ...requestOptions } = opts;
@@ -3948,16 +3963,21 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
         signal: controller.signal,
       });
       const finalUrl = response.url || current;
-      if (!permittedHop(finalUrl, hop)) {
+      // A few edge runtimes report a redirected response URL even for manual
+      // redirects. Count and validate that implicit hop just like a Location hop.
+      const finalHop = hop + (finalUrl === current ? 0 : 1);
+      if (finalHop > 5 || !permittedHop(finalUrl, finalHop)) {
         await response.body?.cancel().catch(() => {});
-        return { forbidden: true, url: finalUrl };
+        return finalHop > 5
+          ? { tooManyRedirects: true, url: finalUrl }
+          : { forbidden: true, url: finalUrl };
       }
 
       const location = response.headers.get('location');
       if (response.status >= 300 && response.status < 400 && location) {
         let next;
         try {
-          const parsed = new URL(location, current);
+          const parsed = new URL(location, finalUrl);
           parsed.hash = '';
           next = parsed.href;
         } catch (e) {
@@ -3965,10 +3985,11 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
           return { forbidden: true, url: location };
         }
         await response.body?.cancel().catch(() => {});
-        if (!permittedHop(next, hop + 1)) return { forbidden: true, url: next };
-        if (hop === 5) return { tooManyRedirects: true, url: next };
+        const nextHop = finalHop + 1;
+        if (nextHop > 5) return { tooManyRedirects: true, url: next };
+        if (!permittedHop(next, nextHop)) return { forbidden: true, url: next };
 
-        const previousOrigin = new URL(current).origin;
+        const previousOrigin = new URL(finalUrl).origin;
         const nextOrigin = new URL(next).origin;
         if (nextOrigin !== previousOrigin) {
           for (const name of ['authorization', 'proxy-authorization', 'cookie']) removeHeader(headers, name);
@@ -3982,6 +4003,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
           }
         }
         current = next;
+        if (finalHop > hop) hop = finalHop;
         continue;
       }
       return { response, url: finalUrl, deadline };

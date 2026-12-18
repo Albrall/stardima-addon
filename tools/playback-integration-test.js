@@ -375,45 +375,59 @@ test('Range proxy forwards seeking headers and preserves partial-content respons
 });
 
 
-test('Lulustream HLS proxy preserves the canonical Referer and Origin for playlist and segments', async () => {
+test('Lulustream HLS proxy preserves canonical headers and follows dynamic redirects across signed media hops', async () => {
   const { default: worker } = await import('../worker-addon.js');
   const originalFetch = globalThis.fetch;
   const embed = 'https://lulustream.com/e/qzo743fgg29c';
   const player = 'https://luplaylu.com/e/qzo743fgg29c';
   const master = 'https://ab12.tnmr.org/hls/master.m3u8?sig=fixture';
+  const reportedMaster = 'https://master-edge.rotated.example.net/hls/master.m3u8?sig=runtime';
+  const finalMaster = 'https://master-edge.rotated.example.net/hls/final.m3u8?sig=final';
   const segment = 'https://ab12.tnmr.org/hls/segment-00001.ts?sig=fixture';
+  const redirectedSegment = 'https://segment-edge.rotated.example.org/hls/segment-00001.ts?sig=rotated';
+  const env = { STARDIMA_PROXY_SECRET: 'lulustream-worker-scope-test-shared-secret-over-32-bytes' };
   const requests = [];
   globalThis.fetch = async (input, options = {}) => {
     const url = String(input);
-    requests.push({ url, headers: options.headers });
+    requests.push({ url, headers: options.headers, redirect: options.redirect });
     if (url === player) return new Response(`<script>file="${master}"</script>`);
-    if (url === master) return new Response(
+    if (url === master) {
+      const response = new Response(null, { status: 302, headers: { location: 'final.m3u8?sig=final' } });
+      Object.defineProperty(response, 'url', { value: reportedMaster });
+      return response;
+    }
+    if (url === finalMaster) return new Response(
       `#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n${segment}\n#EXT-X-ENDLIST\n`,
       { headers: { 'content-type': 'application/vnd.apple.mpegurl' } },
     );
-    if (url === segment) return new Response(new Uint8Array(376).fill(0x47), {
+    if (url === segment) return new Response(null, { status: 302, headers: { location: redirectedSegment } });
+    if (url === redirectedSegment) return new Response(new Uint8Array(376).fill(0x47), {
       headers: { 'content-type': 'video/mp2t' },
     });
     throw new Error('Unexpected fetch ' + url);
   };
   try {
     const token = Buffer.from(embed).toString('base64url');
-    const response = await worker.fetch(new Request('https://addon.example/proxy/embed.m3u8?u=' + token), {}, {});
+    const response = await worker.fetch(new Request('https://addon.example/proxy/embed.m3u8?u=' + token), env, {});
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type') || '', /mpegurl/i);
     const playlist = await response.text();
     const proxiedSegment = playlist.split(/\r?\n/).find(line => line.startsWith('https://addon.example/proxy?'));
     assert.ok(proxiedSegment, 'The HLS segment must be an in-app media URL');
-    const media = await worker.fetch(new Request(proxiedSegment), {}, {});
+    assert.ok(new URL(proxiedSegment).searchParams.get('s'), 'The segment URL is signed and target-scoped');
+    const media = await worker.fetch(new Request(proxiedSegment), env, {});
     assert.equal(media.status, 200);
     assert.equal(media.headers.get('content-type'), 'video/mp2t');
     assert.equal((await media.arrayBuffer()).byteLength, 376);
     assert.ok(!requests.some(row => row.url === embed), 'Resolve through luplaylu.com instead of the unusable canonical upload host');
-    for (const url of [player, master, segment]) {
+    assert.deepEqual(requests.map(row => row.url).filter(url => [player, master, finalMaster, segment, redirectedSegment].includes(url)),
+      [player, master, finalMaster, segment, redirectedSegment], 'The reported and explicit dynamic CDN hops are all followed');
+    for (const url of [player, master, finalMaster, segment, redirectedSegment]) {
       const request = requests.find(row => row.url === url);
       assert.ok(request, 'Expected upstream request to ' + new URL(url).hostname);
       assert.equal(headerValue(request.headers, 'referer'), 'https://lulustream.com/');
       assert.equal(headerValue(request.headers, 'origin'), 'https://lulustream.com');
+      assert.equal(request.redirect, 'manual');
     }
   } finally { globalThis.fetch = originalFetch; }
 });
@@ -466,6 +480,9 @@ test('Dynamic CDN URLs extracted from an allowed embed are signed, scope-limited
   const privateEmbed = 'https://mixdrop.co/e/private-segment';
   const master = 'https://media-edge.dynamic-cdn.example.net/hls/master.m3u8?sig=playlist';
   const segment = 'https://chunk-77.segment-cdn.example.org/hls/chunk.ts?sig=segment';
+  const runtimeRedirect = 'https://rotated-88.edge-dynamic.example.com/hls/chunk.ts?sig=rotated-1';
+  const secondRedirect = 'https://rotated-99.edge-dynamic.example.org/hls/chunk.ts?sig=rotated-2';
+  const finalSegment = 'https://segment-31.new-cdn.example.io/hls/chunk.ts?sig=rotated-3';
   const requests = [];
   let privateManifest = false;
   globalThis.fetch = async (input, options = {}) => {
@@ -477,7 +494,15 @@ test('Dynamic CDN URLs extracted from an allowed embed are signed, scope-limited
       : `#EXTM3U\n#EXTINF:6,\n${segment}\n#EXT-X-ENDLIST\n`, {
         headers: { 'content-type': 'application/vnd.apple.mpegurl' },
       });
-    if (url === segment) return new Response(new Uint8Array([0x47, 1, 2, 3]), { headers: { 'content-type': 'video/mp2t' } });
+    if (url === segment) {
+      // Some edge runtimes report the rotated CDN in response.url even though the
+      // request used manual redirects. Keep validating and following later hops.
+      const response = new Response(null, { status: 302, headers: { location: secondRedirect } });
+      Object.defineProperty(response, 'url', { value: runtimeRedirect });
+      return response;
+    }
+    if (url === secondRedirect) return new Response(null, { status: 307, headers: { location: finalSegment } });
+    if (url === finalSegment) return new Response(new Uint8Array([0x47, 1, 2, 3]), { headers: { 'content-type': 'video/mp2t' } });
     throw new Error('Unexpected CDN request to ' + new URL(url).hostname);
   };
   const env = { STARDIMA_PROXY_SECRET: secret };
@@ -501,6 +526,10 @@ test('Dynamic CDN URLs extracted from an allowed embed are signed, scope-limited
     const mediaRequest = requests.find(call => call.url === segment);
     assert.ok(mediaRequest);
     assert.equal(mediaRequest.redirect, 'manual');
+    const mediaHops = requests.filter(call => [segment, secondRedirect, finalSegment].includes(call.url));
+    assert.deepEqual(mediaHops.map(call => call.url), [segment, secondRedirect, finalSegment],
+      'Signed media follows each dynamically allowlisted CDN hop after the initial target');
+    assert.ok(mediaHops.every(call => call.redirect === 'manual'));
 
     const beforeForgery = requests.length;
     const forged = new URL(scopedUrl);
