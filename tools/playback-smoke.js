@@ -15,7 +15,8 @@ if (!/^https?:\/\//.test(base)) throw new Error('Set ADDON_URL to the instance b
 const addonOrigin = new URL(base).origin;
 const relayUrl = process.env.STARDIMA_RELAY_URL ? new URL(process.env.STARDIMA_RELAY_URL) : null;
 const allowedHosts = [...new Set([new URL(base).hostname, ...(relayUrl ? [relayUrl.hostname] : []), ...ALLOWED_TARGET_DOMAINS, 'site.word.tn'])];
-const report = { checkedAt: new Date().toISOString(), addon: base, samples: [], targetEpisode: null, dynamicCdnSample: null, limitations: [
+const relayOnly = process.env.RELAY_PLAYBACK_ONLY === '1';
+const report = { checkedAt: new Date().toISOString(), addon: base, mode: relayOnly ? 'relay-acceptance' : 'full-playback', samples: [], targetEpisode: null, dynamicCdnSample: null, limitations: [
   'Media bytes and byte seeking only; no Nuvio device/decoder playback test.',
   'The target series/season/episode metadata is checked, but media bytes do not prove the underlying video or dub matches that metadata.',
   'A passing proxyHeaders contract check does not establish that Nuvio applies Referer/Origin to every HLS segment; validate on the target Nuvio version/device.',
@@ -150,28 +151,30 @@ async function fetchBytes(url, headers, limit, timeoutMs, range) {
   const requestHeaders = { ...headers };
   if (range) requestHeaders.Range = range;
   const signal = AbortSignal.timeout(timeoutMs);
-  let response;
+  let response, finalUrl = target;
   if (new URL(target).origin === addonOrigin) {
     response = await fetch(target, { signal, headers: requestHeaders });
+    finalUrl = response.url || target;
   } else {
     const hostname = new URL(target).hostname;
     const fetched = await fetchAllowed(target, { signal, headers: requestHeaders }, timeoutMs, fetch, [], [hostname], true);
     if (fetched.forbidden || fetched.tooManyRedirects) throw new Error('Media redirect rejected by public-host guard');
     response = fetched.response;
+    finalUrl = fetched.url || response.url || target;
   }
   if (!response.ok) {
     let detail = '';
     try { detail = sanitizeDiagnostic(new TextDecoder().decode(await readWithLimit(response.clone(), 1024))); } catch {}
     throw new Error(`Media request HTTP ${response.status}${detail ? ': ' + detail : ''}`);
   }
-  return { response, bytes: await readWithLimit(response, limit) };
+  return { response, bytes: await readWithLimit(response, limit), url: finalUrl };
 }
 
 async function loadMediaPlaylist(url, headers) {
   let current = url;
   for (let depth = 0; depth < 4; depth++) {
-    const { response, bytes } = await fetchBytes(current, headers, 2 * 1024 * 1024, 25000);
-    const effectiveUrl = response.url || current;
+    const { response, bytes, url } = await fetchBytes(current, headers, 2 * 1024 * 1024, 25000);
+    const effectiveUrl = url || response.url || current;
     const parsed = parsePlaylist(new TextDecoder().decode(bytes));
     if (parsed.kind === 'master') {
       const variant = parsed.variants.sort((a, b) => b.bandwidth - a.bandwidth)[0];
@@ -317,32 +320,57 @@ async function checkTargetEpisode() {
 }
 async function checkDynamicCdnSample() {
   const id = 'stardima:6b1d761cd81c5:107729';
-  const row = { id, ok: false, expectedPlaylistRoute: '/proxy/embed.m3u8' };
+  const row = { id, ok: false, expectedPlaylistRoute: '/relay/v1/embed', expectedSegmentRoute: '/relay/v1/media' };
   report.dynamicCdnSample = row;
   try {
     const { data } = await get('/stream/series/' + encodeURIComponent(id) + '.json');
     const candidate = (data.streams || []).find(stream => {
-      if (!stream.url) return false;
-      try { return new URL(stream.url, base).pathname === '/proxy/embed.m3u8'; }
-      catch { return false; }
+      if (!stream.url || !/uqload/i.test(stream.name || '')) return false;
+      try {
+        const url = new URL(stream.url, base);
+        return url.pathname === '/relay/v1/embed' && (!relayUrl || url.origin === relayUrl.origin);
+      } catch { return false; }
     });
-    if (!candidate) throw new Error('No /proxy/embed.m3u8 stream row was returned for the target loop');
+    if (!candidate) throw new Error('No Uqload /relay/v1/embed stream from the configured Relay was returned for GT1');
     row.sourceName = candidate.name || 'unnamed';
+    const relayOrigin = new URL(candidate.url, base).origin;
+    row.relayOrigin = relayOrigin;
+    if (relayUrl && relayOrigin !== relayUrl.origin) throw new Error('GT1 stream does not use the configured STARDIMA_RELAY_URL');
     const headers = candidate.behaviorHints?.proxyHeaders?.request || {};
     let current = safeMediaUrl(candidate.url);
     let segmentUrl = null;
     let playlistBody = '';
+    row.playlistResponses = [];
     for (let depth = 0; depth < 4; depth++) {
+      const requestUrl = new URL(current);
+      const requestRoute = requestUrl.pathname;
+      if (requestUrl.origin !== relayOrigin
+          || requestRoute !== (depth === 0 ? '/relay/v1/embed' : '/relay/v1/media')) {
+        throw new Error('GT1 HLS playlist escaped the configured Relay routes');
+      }
       const fetched = await fetchBytes(current, headers, 1024 * 1024, 25000);
+      const effectiveUrl = fetched.url || fetched.response.url || current;
+      const contentType = fetched.response.headers.get('content-type') || '';
+      row.playlistResponses.push({ route: requestRoute, status: fetched.response.status, bytes: fetched.bytes.byteLength, contentType });
       row.playlistStatus = fetched.response.status;
-      row.playlistContentType = fetched.response.headers.get('content-type') || '';
-      row.playlistRoute = new URL(current).pathname;
+      row.playlistContentType = contentType;
+      row.playlistRoute = requestRoute;
+      if (depth === 0) {
+        row.embedPlaylistStatus = fetched.response.status;
+        row.embedPlaylistBytes = fetched.bytes.byteLength;
+        if (new URL(effectiveUrl).origin !== relayOrigin) throw new Error('GT1 playlist response left the configured Relay origin');
+        if (fetched.response.status !== 200) throw new Error(`GT1 /relay/v1/embed returned HTTP ${fetched.response.status}, expected 200`);
+      }
       playlistBody = new TextDecoder().decode(fetched.bytes);
-      if (!playlistBody.trimStart().startsWith('#EXTM3U')) throw new Error('Proxy response is not an HLS playlist');
+      if (!playlistBody.trimStart().startsWith('#EXTM3U')) throw new Error('Relay response is not an HLS playlist');
       const lines = playlistBody.split(/\r?\n/).map(line => line.trim());
       const next = lines.find(line => line && !line.startsWith('#'));
       if (!next) throw new Error('HLS playlist has no child playlist or media segment');
-      const resolved = safeMediaUrl(new URL(next, fetched.response.url || current).href);
+      const nextUrl = new URL(next, effectiveUrl);
+      if (nextUrl.origin !== relayOrigin || nextUrl.pathname !== '/relay/v1/media') {
+        throw new Error('GT1 HLS child URI is not a signed Relay media route');
+      }
+      const resolved = safeMediaUrl(nextUrl.href);
       if (lines.some(line => line.startsWith('#EXT-X-STREAM-INF')) || /\.m3u8(?:\?|$)/i.test(resolved)) {
         current = resolved;
         continue;
@@ -350,18 +378,18 @@ async function checkDynamicCdnSample() {
       segmentUrl = resolved;
       break;
     }
-    if (!segmentUrl) throw new Error('No media segment found within four HLS playlist levels');
+    if (!segmentUrl) throw new Error('No media segment found within four Relay playlist levels');
     const segment = new URL(segmentUrl);
     row.segmentRoute = segment.pathname;
-    row.segmentUsesProxy = segment.pathname === '/proxy' || segment.pathname.startsWith('/proxy/');
-    if (!row.segmentUsesProxy) throw new Error('First HLS segment did not route through /proxy');
+    row.segmentUsesRelay = segment.origin === relayOrigin && segment.pathname === '/relay/v1/media';
+    if (!row.segmentUsesRelay) throw new Error('First GT1 HLS segment did not route through the configured Relay');
     const fetchedSegment = await fetchBytes(segmentUrl, headers, 65536, 20000, 'bytes=0-2047');
     row.segmentStatus = fetchedSegment.response.status;
     row.segmentBytes = fetchedSegment.bytes.byteLength;
-    if (![200, 206].includes(row.segmentStatus) || !row.segmentBytes) throw new Error('First proxied media segment returned no bytes');
+    if (![200, 206].includes(row.segmentStatus) || !row.segmentBytes) throw new Error('First Relay HLS segment returned no bytes');
     row.ok = true;
   } catch (error) { row.error = sanitizeDiagnostic(error.message); }
-  console.log(`::${row.ok ? 'notice' : 'error'} title=Dynamic CDN proxy sample::${JSON.stringify(row)}`);
+  console.log(`::${row.ok ? 'notice' : 'error'} title=GT1 Relay Uqload sample::${JSON.stringify(row)}`);
 }
 
 async function check(id, source) {
@@ -424,19 +452,27 @@ async function check(id, source) {
   console.log(`::${row.ok ? 'notice' : 'error'} title=Playback sample::${JSON.stringify(row)}`);
 }
 try {
-  const { data: manifest } = await get('/manifest.json');
-  if (!manifest.catalogs?.some(c => c.id === 'dimatoon')) throw new Error('Dima shelf missing');
+  if (relayOnly && !relayUrl) throw new Error('Set STARDIMA_RELAY_URL to the configured Deno Relay origin');
+  if (!relayOnly) {
+    const { data: manifest } = await get('/manifest.json');
+    if (!manifest.catalogs?.some(c => c.id === 'dimatoon')) throw new Error('Dima shelf missing');
+  }
   await checkTargetEpisode();
   await checkDynamicCdnSample();
-  await check('dimatoon-digimon-adventure-part-1', 'dima');
-  await check('dimatoon-football-heroes-part-1', 'dima');
-  await check('dimanative-22', 'dima-native');
-  await check('dimanative-196', 'dima-native');
-  await check('stardima:video-98', 'dima-backup');
+  if (!relayOnly) {
+    await check('dimatoon-digimon-adventure-part-1', 'dima');
+    await check('dimatoon-football-heroes-part-1', 'dima');
+    await check('dimanative-22', 'dima-native');
+    await check('dimanative-196', 'dima-native');
+    await check('stardima:video-98', 'dima-backup');
+  }
 } catch (e) { report.error = e.message; }
-report.ok = !report.error && report.samples.length === 5 && report.samples.every(s => s.ok)
-  && report.targetEpisode?.lulustreamOk === true && report.dynamicCdnSample?.ok === true;
+const relayedPlaybackOk = report.targetEpisode?.lulustreamOk === true && report.dynamicCdnSample?.ok === true;
+report.ok = !report.error && relayedPlaybackOk
+  && (relayOnly || (report.samples.length === 5 && report.samples.every(s => s.ok)));
 // Never save or log signed playback URLs or proxy headers.
 writeFileSync('playback-smoke-report.json', JSON.stringify(report, null, 2) + '\n');
-console.log(report.ok ? 'PASS: sampled media, seeking and next-episode hints' : 'FAIL: inspect playback-smoke-report.json');
+console.log(report.ok
+  ? (relayOnly ? 'PASS: Relay-backed Uqload and Lulustream acceptance' : 'PASS: sampled media, seeking and next-episode hints')
+  : 'FAIL: inspect playback-smoke-report.json');
 if (!report.ok) process.exitCode = 1;

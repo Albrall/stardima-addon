@@ -1,0 +1,81 @@
+name: Deploy Deno Relay & verify playback
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_production:
+        description: 'Confirm production deploy to Deno Deploy app krtoon-zaman (run from main only)'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deno-deploy-krtoon-zaman
+  cancel-in-progress: false
+
+jobs:
+  deploy-and-verify:
+    if: github.ref == 'refs/heads/main' && inputs.confirm_production
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+
+      - name: Rebuild Worker bundle
+        run: node src/build-worker.js
+
+      - name: Run automated tests
+        run: npm test
+
+      - name: Verify bundle syntax
+        run: npm run check
+
+      - name: Build and verify Deno Relay bundle
+        run: |
+          node --check deploy/deno/main.js
+          node src/build-relay.js deno-upload/relay-addon.js
+          node --check deno-upload/relay-addon.js
+
+      - name: Setup Deno CLI
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.x
+
+      - name: Check Deno Deploy credential
+        shell: bash
+        env:
+          DENO_DEPLOY_TOKEN: ${{ secrets.DENO_DEPLOY_TOKEN }}
+        run: |
+          if [[ -z "${DENO_DEPLOY_TOKEN:-}" ]]; then
+            echo "::error::Add the repository Actions secret DENO_DEPLOY_TOKEN before running this workflow."
+            exit 1
+          fi
+
+      - name: Deploy Relay to Deno Deploy
+        env:
+          DENO_DEPLOY_TOKEN: ${{ secrets.DENO_DEPLOY_TOKEN }}
+        run: sh deploy/deno/deploy.sh
+
+      - name: Verify Relay-backed Uqload and Lulustream playback
+        run: npm run smoke:playback
+        env:
+          ADDON_URL: https://krtoonzaman.albranmaze7.workers.dev
+          STARDIMA_RELAY_URL: https://krtoon-zaman.albrall.deno.net
+          RELAY_PLAYBACK_ONLY: '1'
+
+      - name: Save live playback report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deno-relay-playback-report
+          path: playback-smoke-report.json
+          if-no-files-found: warn
