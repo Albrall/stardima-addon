@@ -4,7 +4,7 @@ Date: 2026-11-28. This is sampled technical validation, not certification of the
 
 ## Deterministic checks
 
-`npm test` runs 55 unit/integration tests, including:
+`npm test` runs 62 unit/integration tests, including:
 
 - media signatures vs HTML/error pages; HLS playlist-to-segment traversal;
 - Lulustream redirect handling and canonical Referer/Origin on probe, playlist and segment requests;
@@ -15,25 +15,28 @@ Date: 2026-11-28. This is sampled technical validation, not certification of the
 - bounded parallel server discovery and upload-pending handling;
 - parallel edition lookup, shared raw metadata and discovery across viewers;
 - unmodified season/episode coordinates and separate presentation aliases;
-- Dima-first ordering only for an audit-eligible exact-title mapping with explicit positive-integer part/season and episode coordinates; a missing season is not defaulted to part 1, Stardima alternatives remain, excluded/missing mappings are not promoted, and outage/login/pending scenarios stay honest;
+- Stardima direct rows precede their cloud/Relay alternatives; Dima is appended as a backup only for an audit-eligible exact-title mapping with explicit positive-integer part/season and episode coordinates. A missing season is not defaulted to part 1, excluded/missing mappings are not promoted, and outage/login/pending scenarios stay honest;
 - shared direct/cloud source groups and per-episode filenames;
 - forwarding Range and retaining 206/Content-Range;
 - empty metadata retry instead of poisoning the detail cache;
 - rejection of a permitted wrapper with a forbidden inner URL;
-- acceptance of the exact iimag wrapper, normalization to the Lulustream `luplaylu.com` player alias, canonical headers, and HLS segment rewriting through the addon proxy.
+- acceptance of the exact iimag wrapper, normalization to the Lulustream `luplaylu.com` player alias, canonical headers, and HLS segment rewriting through the addon proxy;
+- dynamic HTTPS media-CDN extraction from an allowed embed, blocked credentials/ports/private IPs, revalidation across public redirects, and HMAC-scoped `/proxy` URLs for unlisted CDNs;
+- authenticated Relay `/resolve`, signed Relay embed/media tickets, HLS segment rewriting, Range forwarding, and Worker↔Relay ticket compatibility under mocked upstream responses;
+- direct stream rows carrying both `Referer` and `Origin` in `behaviorHints.proxyHeaders.request`, with direct rows ordered before cloud alternatives and Dima appended as an eligible backup.
 
-The source build, syntax check and offline Dima audit also pass.
+Latest local validation on 2026-11-28: `npm test` passed **62/62**; `npm run build`, Relay bundle generation, `npm run check`, `node --check deno-upload/relay-addon.js`, and `npm run audit:dima` passed. The offline audit found 118 source series, 6,845 episode entries, 116 mappings (75 eligible, 41 excluded), and `indexIssues: 0`. These checks use local fixtures/snapshots; they are not live source/Nuvio validation.
 
 ## Target episode: «أسرار ليلى», season 1 episode 1 (Stardima ID 2268)
 
 - The current Stardima page for ID `2268` identifies it as episode 1 of season 1 under `اسرار ليلى`; its episode list labels the source row `www.stardima.com Akubi Girl 01` ([episode page](https://www.stardima.com/tvshow/video-78/play/2268)). The test Worker metadata independently reports series `اسرار ليلى`, season 1, episode 1. Thus `Akubi Girl 01` is the provider/source label, not evidence that the target episode ID is mismatched.
 - Hyperwatching lists Uqload and Lulustream among the stream and download sources. The Lulustream file page identifies `www.stardima.com Akubi Girl 01`, duration `22:39`, size `79.8 MB`.
-- The addon previously sent only `Referer` to the Lulustream CDN during verification and proxy playback. A current ResolveURL report for the same `*.tnmr.org` service uses canonical `Referer: https://lulustream.com/` and `Origin: https://lulustream.com`; its maintainer reports playback with Inputstream Adaptive ([issue #1583](https://github.com/Gujal00/ResolveURL/issues/1583)). The addon now canonicalizes the `luplaylu.com` redirect to the service origin, sends both headers for probes and every proxied HLS request, and puts an in-app HLS proxy URL first to avoid relying on a signed token being usable from Nuvio's IP.
+- The addon previously sent only `Referer` to the Lulustream CDN during verification and proxy playback. A current ResolveURL report for the same `*.tnmr.org` service uses canonical `Referer: https://lulustream.com/` and `Origin: https://lulustream.com`; its maintainer reports playback with Inputstream Adaptive ([issue #1583](https://github.com/Gujal00/ResolveURL/issues/1583)). The addon canonicalizes the `luplaylu.com` redirect and emits both headers on direct HLS rows and upstream playlist/segment requests. The direct row now precedes its in-app cloud fallback. Deterministic tests prove what the add-on sends; they do **not** show whether Nuvio applies `proxyHeaders.request` to every segment request.
 - The Uqload embed is still discovered and was inspected live; the local resolver rejects the tested `/taunt/promo/` HLS asset rather than passing its short promo as the episode. No Premium purchase is assumed.
 - Deterministic tests prove that the exact Lulustream embed ID is normalized to the player alias, yields an HLS response through the addon route, rewrites the segment to an in-app `url`, and forwards canonical headers. This is a mocked upstream exchange, **not** a live extraction of this episode's signed playlist and **not** an actual Nuvio-device playback test.
-- `tools/playback-smoke.js` checks this exact episode ID and asserts the series title plus season/episode numbers before checking media. It requires a 20–25 minute playlist and verifies the first TS/MP4 segment plus an AES-128 key/decryption when present. It cannot decode the full episode or prove the audio/dub identity, and it does not run the Nuvio TV client.
+- `tools/playback-smoke.js` checks this episode's metadata and media, and separately checks the requested GT1 loop `stardima:6b1d761cd81c5:107729`: a `/proxy/embed.m3u8` response plus a first segment routed through `/proxy`. The script also verifies a 20–25 minute playlist and the first TS/MP4 segment plus an AES-128 key/decryption for its older target sample. It cannot decode the full episode or prove the audio/dub identity, and it does not run the Nuvio TV client.
 
-## Current live blocker (2026-11-28)
+## Previous live blocker (historical; before the dynamic-CDN and Deno Relay changes)
 
 - The isolated deployment cleared the add-on's old hostname gate: the stream response now emits `/proxy/embed.m3u8`, and direct `/resolve` of the `luplaylu.com` player returns `type: hls`. The decoded `iimag` wrapper itself still does not resolve, so the addon now normalizes `lulustream.com/e/...` to that player alias first.
 - After that alias fix, the add-on proxy reached the manifest request but returned HTTP 403 with `could not resolve a working stream edge (last status 403)`. This differs from the former `forbidden embed domain` response: the worker allowlist passed and the resolver found an HLS URL.
@@ -41,11 +44,19 @@ The source build, syntax check and offline Dima audit also pass.
 - The direct runner request got an Nginx `403 Forbidden` page for the fresh HLS URL under all four tested header sets; the Worker path also reports upstream edge status 403. Since `/resolve/` returns `type: hls`, the evidence points past the add-on's host allowlist to the upstream HLS endpoint/edge or its token/network policy. The exact rejection rule is not exposed by the 403 response. No manifest, segment, Range, or Nuvio playback was verified; this does not prove that every viewer device or a provider-authorized route is blocked.
 - Episode identity is confirmed at the catalog-metadata level: the current Stardima episode page and the test Worker both identify `video-78:2268` as season 1, episode 1 of `اسرار ليلى`. `www.stardima.com Akubi Girl 01` is the source label, not an identity mismatch. This still does not establish the actual media's audio/dub. The same run's unrelated `stardima:video-98` sample also failed to produce recognizable media bytes.
 
+## Current branch implementation and remaining live checks (2026-11-28)
+
+- Dynamic CDN support is implemented only for an HTTPS media URL extracted from an allowlisted embed. Credentials, custom ports, local/private IP ranges, promo paths, unsafe redirects, and unsafe playlist URIs are rejected. Dynamic `/proxy` targets use HMAC tickets scoped to a URL; the worker does not become a general public proxy.
+- The Deno Relay implementation adds authenticated `/relay/v1/resolve` plus signed `/relay/v1/embed` and `/relay/v1/media` routes. The Cloudflare worker calls Relay for Uqload when `STARDIMA_RELAY_URL` and the shared `STARDIMA_PROXY_SECRET` are configured. Setup is documented in [`private-media-relay.md`](private-media-relay.md).
+- Direct rows now carry `behaviorHints.proxyHeaders.request` with `Referer` and `Origin`; when source resolution succeeds, those rows appear before cloud/Relay fallbacks. Integration tests inspect the emitted object and simulate requests, not the Nuvio client.
+- Old static host priorities and `DEAD_FROM_EDGE` flags were cleared because they came from pre-Relay measurements. Until a new live report exists, unknown providers keep their source order and successful episode-level media probes move verified hosts up. This is intentionally **not** a new measured ranking.
+- Local deterministic checks in this branch cover the security and routing contracts. This turn has **not** deployed/configured the Deno Relay or Cloudflare test Worker, has not run a live `/proxy/embed.m3u8` request for `stardima:6b1d761cd81c5:107729`, and has not measured Uqload/Lulustream/Mixdrop/Streamhg after these changes.
+- Run `ADDON_URL=<isolated-test-worker> HOST_SAMPLE_IDS='stardima:6b1d761cd81c5:107729,stardima:video-78:2268' npm run measure:hosts` after deployment to create `host-measurement-report.json`. Ensure all four providers have actual samples before changing the measured ranking again. The report records statuses, host labels and byte counts only, not signed URLs/tokens.
+- Nuvio's application of `proxyHeaders` to **all** HLS requests remains untested. Validate direct playback and capture requests for both master/variant playlists and several segments on the target Nuvio version/device. Do not infer it from the deterministic tests.
+
 ## Live validation
 
-The successful workflow results below are historical and predate the Dima-first
-policy in this branch. The current commit `0338724` was deployed to the isolated
-test Worker in [run 48939274429](https://github.com/Albrall/stardima-addon/actions/runs/48939274429): build, unit tests, syntax checks, and test deployment passed, but the live-playback step failed. Its report artifact was produced, but this session could not download it (the artifact endpoint closed the connection), so the exact failing sample is unconfirmed. Production was not deployed.
+The successful workflow results below are historical and do not validate this branch's direct-before-cloud ordering, Dima-backup ordering, dynamic-CDN scope, or private Deno Relay. The earlier commit `0338724` was deployed to the isolated test Worker in [run 48939274429](https://github.com/Albrall/stardima-addon/actions/runs/48939274429): build, unit tests, syntax checks, and test deployment passed, but its live-playback step failed. The report artifact was produced but could not be downloaded (the artifact endpoint closed the connection), so the exact failing sample is unconfirmed. Production was not deployed.
 
 Historical successful verification run (before the final /resolve forbidden-inner-target guard):
 https://github.com/Albrall/stardima-addon/actions/runs/46309431564
@@ -60,7 +71,7 @@ Environment: deployed isolated Cloudflare Worker, requested by a GitHub Actions 
 
 These timings are stream-list response times **after fetching the work's metadata**, not video start times or a before/after benchmark. Results depend on region, cache, and upstream availability. They are not promises for every title or network.
 
-Initial failed live checks were retained in GitHub Actions. They exposed the old source hostname returning unusable metadata and inconsistent direct/cloud source groups. Those live runs predate the Dima-first policy and validate the historical Stardima path only; the new priority is covered by deterministic checks here, not by those older live samples.
+Initial failed live checks were retained in GitHub Actions. They exposed the old source hostname returning unusable metadata and inconsistent direct/cloud source groups. Those runs predate the current direct-before-cloud and Dima-backup ordering; they validate only the historical Stardima path.
 
 ## Coverage and limits
 
@@ -75,7 +86,8 @@ Initial failed live checks were retained in GitHub Actions. They exposed the old
 ## Release checklist
 
 1. Build and run all tests and the offline audit.
-2. Deploy the branch to the isolated validation Worker and run `live_checks`.
-3. Inspect any failed sample; never substitute success of the catalog endpoint for media validation.
-4. Review and merge the current branch to publish the intended package version to the main Worker.
-5. On the TV, verify video start, seeking both directions, and next-episode behavior for one Dima-first eligible match and one Stardima-only/unmatched work; playback auto-failover is not guaranteed.
+2. Deploy/configure the private Deno Relay and the shared Worker/Deno secret as documented; validate `/relay/v1/resolve` is authenticated and returns a real HLS URL, not promo media.
+3. Deploy the branch to the isolated validation Worker only. Run `npm run smoke:playback` and `npm run measure:hosts`; verify the GT1 `/proxy/embed.m3u8` response and first `/proxy` segment, plus measured samples for Uqload, Lulustream, Mixdrop and Streamhg.
+4. Inspect failures and update weights/`DEAD_FROM_EDGE` only from those reports. Never substitute success of the catalog endpoint or mocked responses for media validation.
+5. On the actual Nuvio device, verify video start, seeking both directions, direct `Referer`/`Origin` on playlist and segment requests, and next-episode behavior for a mapped Dima-backup match and a Stardima-only/unmatched work. Playback auto-failover is not guaranteed.
+6. Do not merge to `main` until the live source, media, Range, and Nuvio checks above have been reviewed.

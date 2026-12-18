@@ -126,6 +126,7 @@ jobs:
         run: npm run check
 
       - name: Deploy to Cloudflare Worker
+        id: deploy_worker
         if: env.CF_API_TOKEN != '' && env.CF_ACCOUNT_ID != ''
         uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
@@ -143,12 +144,27 @@ jobs:
         env:
           ADDON_URL: ${{ github.ref == 'refs/heads/main' && 'https://krtoonzaman.albranmaze7.workers.dev' || 'https://krtoonzaman-dima-test.albranmaze7.workers.dev' }}
 
+      - name: Measure live host success rates
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.live_checks && steps.deploy_worker.outcome == 'success'
+        run: npm run measure:hosts
+        env:
+          ADDON_URL: ${{ github.ref == 'refs/heads/main' && 'https://krtoonzaman.albranmaze7.workers.dev' || 'https://krtoonzaman-dima-test.albranmaze7.workers.dev' }}
+          HOST_SAMPLE_IDS: stardima:6b1d761cd81c5:107729,stardima:video-78:2268
+
       - name: Save live playback report
         if: always() && github.event_name == 'workflow_dispatch' && inputs.live_checks
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playback-smoke-report
           path: playback-smoke-report.json
+          if-no-files-found: warn
+
+      - name: Save live host measurement report
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.live_checks
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: host-measurement-report
+          path: host-measurement-report.json
           if-no-files-found: warn
 
       - name: Extract Version

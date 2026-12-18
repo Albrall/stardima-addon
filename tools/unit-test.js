@@ -17,6 +17,7 @@ const hosts = require('../src/lib/hosts.js');
 const unpacker = require('../src/lib/unpacker.js');
 const { LruCache } = require('../src/lib/async-tools.js');
 const safeFetch = require('../src/lib/safe-fetch.js');
+const relayHandler = require('../src/lib/relay-handler.js');
 const catalogBuilder = require('../src/build-index.js');
 const paginatedScan = require('../src/lib/paginated-scan.js');
 const genreBuilder = require('../src/build-genres.js');
@@ -82,6 +83,36 @@ test('Safe fetch revalidates every redirect and applies browser-style POST downg
   assert.equal(safeFetch.isAllowedProxyUrl('https://iimag.top/embed2/?id=https%3A%2F%2Flulustream.com%2Fe%2Fqzo743fgg29c'), true);
   assert.equal(safeFetch.isAllowedProxyUrl('https://lulustream.com.attacker.example/e/qzo743fgg29c'), false);
   assert.equal(safeFetch.isAllowedProxyUrl('https://luplaylu.com.attacker.example/e/qzo743fgg29c'), false);
+  assert.equal(safeFetch.isSafePublicHttpsUrl('https://cdn-a.edge-example.net/master.m3u8'), true);
+  assert.equal(safeFetch.isSafePublicHttpsUrl('http://cdn-a.edge-example.net/master.m3u8'), false);
+  assert.equal(safeFetch.isSafePublicHttpsUrl('https://user@cdn-a.edge-example.net/master.m3u8'), false);
+  assert.equal(safeFetch.isSafePublicHttpsUrl('https://cdn-a.edge-example.net:8443/master.m3u8'), false);
+  for (const url of [
+    'https://127.0.0.1/file', 'https://10.2.3.4/file', 'https://192.168.1.8/file',
+    'https://169.254.169.254/latest/meta-data', 'https://172.20.1.1/file',
+    'https://100.64.0.1/file', 'https://localhost/file', 'https://service.internal/file',
+    'https://[::1]/file', 'https://[fe80::1]/file', 'https://[fc00::1]/file',
+    'https://[::ffff:192.168.1.1]/file', 'https://[2001:db8::1]/file',
+  ]) assert.equal(safeFetch.isSafePublicHttpsUrl(url), false, url);
+  assert.equal(safeFetch.isSafePublicHttpsUrl('https://8.8.8.8/file'), true);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://cdn-a.edge-example.net/master.m3u8', [], ['cdn-a.edge-example.net']), true);
+  assert.equal(safeFetch.isAllowedProxyUrl('https://cdn-a.edge-example.net.attacker.org/master.m3u8', [], ['cdn-a.edge-example.net']), false);
+
+  let dynamicCalls = 0;
+  const dynamic = await safeFetch.fetchAllowed('https://cdn-a.edge-example.net/master.m3u8', {}, 1000,
+    async (input) => {
+      dynamicCalls++;
+      if (String(input).includes('cdn-a')) return new Response(null, { status: 302, headers: { location: 'https://cdn-b.edge-example.org/master.m3u8' } });
+      return new Response('playlist');
+    }, [], ['cdn-a.edge-example.net'], true);
+  assert.equal(dynamic.response.status, 200);
+  assert.equal(dynamicCalls, 2, 'A public dynamic CDN redirect is checked and followed');
+  dynamicCalls = 0;
+  const privateRedirect = await safeFetch.fetchAllowed('https://cdn-a.edge-example.net/master.m3u8', {}, 1000,
+    async () => { dynamicCalls++; return new Response(null, { status: 302, headers: { location: 'https://169.254.169.254/latest/meta-data' } }); },
+    [], ['cdn-a.edge-example.net'], true);
+  assert.equal(privateRedirect.forbidden, true);
+  assert.equal(dynamicCalls, 1, 'Private redirect targets are rejected before a request is made');
 
   const callerController = new AbortController();
   const aborted = safeFetch.fetchAllowed('https://mixdrop.co/slow', { signal: callerController.signal }, 1000,
@@ -153,6 +184,108 @@ test('Uqload embed requests use the provider Referer and reject a promo-only sou
     assert.equal(request.url, embed);
     assert.equal(request.headers.get('referer'), 'https://uqload.vc/');
     assert.equal(request.headers.get('origin'), 'https://uqload.vc');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Embed extraction accepts safe HTTPS CDN hosts outside the static list and rejects unsafe targets', async () => {
+  const originalFetch = globalThis.fetch;
+  const embed = 'https://uqload.vc/embed-dynamic-cdn.html';
+  try {
+    for (const [media, expected] of [
+      ['https://edge-77.asset-example.net/path/master.m3u8?token=opaque', true],
+      ['http://edge-77.asset-example.net/path/master.m3u8', false],
+      ['https://127.0.0.1/path/master.m3u8', false],
+      ['https://user@edge-77.asset-example.net/path/master.m3u8', false],
+      ['https://edge-77.asset-example.net:9443/path/master.m3u8', false],
+    ]) {
+      globalThis.fetch = async () => new Response(`<script>file="${media}"</script>`);
+      const resolved = await hosts.resolveHost(embed);
+      assert.equal(!!resolved, expected, media);
+      if (resolved) {
+        assert.equal(resolved.url, media);
+        assert.equal(resolved.type, 'hls');
+      }
+    }
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Private relay authenticates resolve and only proxies signed, target-scoped HLS tickets', async () => {
+  const originalFetch = globalThis.fetch;
+  const secret = 'unit-test-shared-secret-with-more-than-32-bytes';
+  const origin = 'https://relay.example.com';
+  const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';
+  const master = 'https://fresh-edge.asset-example.net/hls/master.m3u8?token=live';
+  const segment = 'https://chunk-cdn.asset-example.org/hls/segment-01.ts?token=segment';
+  const upstream = [];
+  try {
+    globalThis.fetch = async (input, options = {}) => {
+      const url = String(input);
+      upstream.push({ url, headers: options.headers, redirect: options.redirect });
+      if (url === embed) return new Response(`<script>file="${master}"</script>`);
+      if (url === master) return new Response(`#EXTM3U\n#EXTINF:6,\n${segment}\n#EXT-X-ENDLIST\n`, {
+        headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+      });
+      if (url === segment) return new Response(new Uint8Array([1, 2, 3, 4]), { status: 206, headers: {
+        'content-type': 'video/mp2t', 'content-range': 'bytes 0-3/100', 'accept-ranges': 'bytes',
+      } });
+      throw new Error('unexpected relay upstream ' + new URL(url).hostname);
+    };
+
+    const encodedEmbed = Buffer.from(embed).toString('base64url');
+    const denied = await relayHandler.handleRelayRequest(
+      new Request(`${origin}/relay/v1/resolve?u=${encodedEmbed}`), secret,
+    );
+    assert.equal(denied.status, 401);
+    assert.equal(upstream.length, 0, 'Unauthenticated /resolve must not trigger source fetches');
+
+    const resolved = await relayHandler.handleRelayRequest(new Request(
+      `${origin}/relay/v1/resolve?u=${encodedEmbed}`, { headers: { Authorization: 'Bearer ' + secret } },
+    ), secret);
+    assert.equal(resolved.status, 200);
+    const resolution = await resolved.json();
+    assert.equal(resolution.url, master);
+    assert.equal(resolution.type, 'hls');
+    assert.ok(!resolution.url.includes('/taunt/promo/'));
+
+    const embedTicket = await relayHandler.issueTicket({ kind: 'relay-embed', embed }, secret);
+    const wrongOrigin = await relayHandler.handleRelayRequest(
+      new Request(`${origin}/relay/v1/embed?t=${encodeURIComponent(embedTicket)}`), secret, 'https://another-relay.example.net',
+    );
+    assert.equal(wrongOrigin.status, 421, 'Configured canonical relay origin prevents Host-header ticket rewriting');
+    const playlistResponse = await relayHandler.handleRelayRequest(
+      new Request(`${origin}/relay/v1/embed?t=${encodeURIComponent(embedTicket)}`), secret, origin,
+    );
+    assert.equal(playlistResponse.status, 200);
+    assert.match(playlistResponse.headers.get('content-type') || '', /mpegurl/i);
+    const playlist = await playlistResponse.text();
+    const mediaUrl = playlist.split(/\r?\n/).find(line => line.startsWith(`${origin}/relay/v1/media?t=`));
+    assert.ok(mediaUrl, 'Playlist segments are rewritten to signed Relay media tickets');
+    const mediaTicket = new URL(mediaUrl).searchParams.get('t');
+    assert.ok(mediaTicket);
+    assert.ok(!mediaTicket.includes(secret), 'The shared HMAC secret is never included in tickets');
+
+    const beforeInvalid = upstream.length;
+    const invalid = await relayHandler.handleRelayRequest(
+      new Request(`${origin}/relay/v1/media?t=${encodeURIComponent(mediaTicket + 'tampered')}`), secret,
+    );
+    assert.equal(invalid.status, 403);
+    assert.equal(upstream.length, beforeInvalid, 'Forged tickets must not fetch a target');
+
+    const mediaResponse = await relayHandler.handleRelayRequest(new Request(mediaUrl, {
+      headers: { Range: 'bytes=0-3' },
+    }), secret);
+    assert.equal(mediaResponse.status, 206);
+    assert.equal(mediaResponse.headers.get('content-range'), 'bytes 0-3/100');
+    assert.deepEqual(Array.from(new Uint8Array(await mediaResponse.arrayBuffer())), [1, 2, 3, 4]);
+    const mediaRequest = upstream.find(item => item.url === segment);
+    assert.equal(mediaRequest.headers.get('range'), 'bytes=0-3');
+    assert.equal(mediaRequest.headers.get('referer'), 'https://uqload.vc/');
+    assert.equal(mediaRequest.redirect, 'manual');
+
+    const openProxy = await relayHandler.handleRelayRequest(
+      new Request(`${origin}/relay/v1/media?u=${encodedEmbed}`), secret,
+    );
+    assert.equal(openProxy.status, 403, 'No raw-URL or unauthenticated proxy form is exposed');
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -532,9 +665,11 @@ test('Worker Bundle Integration Check', async () => {
   assert.ok(catalogIds.includes('stardima-new'));
   assert.ok(catalogIds.includes('stardima-spacetoon'));
   assert.ok(catalogIds.includes('stardima-classic'));
-  assert.equal(manifest.catalogs[0].id, 'dimatoon', 'Dima is the first/default series catalog');
-  assert.match(manifest.catalogs[0].name, /ديما تون.*الأساسي مؤقتًا/);
-  assert.ok(catalogIds.indexOf('stardima') > catalogIds.indexOf('dimatoon'), 'Stardima catalog remains available after Dima');
+  const dimaCatalogIndex = catalogIds.indexOf('dimatoon');
+  assert.equal(dimaCatalogIndex, catalogIds.length - 1, 'Dima is appended after the Stardima catalogs as an extra source');
+  assert.match(manifest.catalogs[dimaCatalogIndex].name, /ديما تون.*مصدر إضافي/);
+  assert.ok(catalogIds.indexOf('stardima') < dimaCatalogIndex, 'Stardima catalog appears before the Dima extra shelf');
+  assert.match(manifest.description, /كتالوج ستارديما أساسي/);
 
   // Test /logo.svg endpoint
   const logoReq = new Request('http://localhost:7000/logo.svg');
@@ -823,7 +958,8 @@ test('Nuvio paging follows skip/pageSize and never depends on User-Agent', async
       'Standalone Dima pages must not overlap');
 
     const chunkManifest = await (await worker.fetch(new Request('https://addon.example/manifest.json?mode=chunked', { headers: nuvioHeaders }), {}, ctx)).json();
-    assert.equal(chunkManifest.catalogs[0].id, 'dimatoon', 'Dima stays the first catalog in chunked mode');
+    assert.equal(chunkManifest.catalogs[0].id, 'stardima-s1', 'Stardima remains the first catalog in chunked mode');
+    assert.equal(chunkManifest.catalogs.at(-1).id, 'dimatoon', 'Dima stays the last extra catalog in chunked mode');
     const chunkIds = chunkManifest.catalogs.map(c => c.id).filter(id => /^stardima-s\d+$/.test(id));
     assert.ok(chunkIds.length > 1);
     for (const catalog of chunkManifest.catalogs.filter(c => /^stardima-[sm]\d+$/.test(c.id))) {
@@ -938,7 +1074,7 @@ test('Dima standalone shelf works with all upstream requests offline', async () 
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('Dima-first playback requires an eligible mapping and exact part/episode', async () => {
+test('Dima backup requires an eligible mapping and exact part/episode', async () => {
   const fs = await import('node:fs');
   const vm = await import('node:vm');
   const source = fs.readFileSync(path.join(__dirname, '../src/worker-router.js'), 'utf8');
@@ -959,10 +1095,10 @@ test('Dima-first playback requires an eligible mapping and exact part/episode', 
   ]) assert.equal(context.dimaEpisode(slug, season, episode), null);
   assert.equal(context.dimaStreams('mapped', null, 1).length, 0, 'A missing source season cannot default to Dima part 1');
   const stream = context.dimaStreams('mapped', 2, 1)[0];
-  assert.equal(stream.name, 'ديما تون · مباشر — أساسي مؤقتًا');
+  assert.equal(stream.name, 'ديما تون · مباشر — خيار احتياطي');
   assert.ok(!stream.name.includes('✓'));
-  assert.ok(source.includes('const finalStreams = [...dimaPrimary, ...luluProxy, ...directFast, ...luluDirect, ...cloudFallback, ...jcFirst, ...externalLinks];'),
-    'Dima must lead only the eligible mapped episode; Stardima/JCartoon alternatives follow and external-only pages stay last');
+  assert.ok(source.includes('const finalStreams = [...directFast, ...luluDirect, ...cloudFallback, ...luluProxy, ...jcFirst, ...dimaBackup, ...externalLinks];'),
+    'Stardima direct/cloud alternatives and JCartoon remain ahead of Dima; external-only pages stay last');
 });
 
 test('Media probe rejects error pages and verifies HLS media bytes', async () => {
@@ -1021,8 +1157,8 @@ test('Server verification cache is episode-specific and expires', async () => {
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/lib/resolver.js'), 'utf8'), context);
   const resolver = context.module.exports;
-  const first = { embedUrl: 'https://host.example/episode-one', name: 'test' };
-  const second = { embedUrl: 'https://host.example/episode-two', name: 'test' };
+  const first = { embedUrl: 'https://host.example.net/episode-one', name: 'test' };
+  const second = { embedUrl: 'https://host.example.net/episode-two', name: 'test' };
   const jobs = [];
   await resolver.orderServers([first], { waitUntil: p => jobs.push(p) });
   await Promise.all(jobs);

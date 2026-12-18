@@ -11,26 +11,117 @@ const ALLOWED_TARGET_DOMAINS = [
   'vidmoly.to', 'vidmoly.me',
 ];
 
+function normalizeHostname(value) {
+  return String(value || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+}
 function isPermittedHost(targetUrlOrHostname, extraAllowedDomains = []) {
   if (!targetUrlOrHostname || typeof targetUrlOrHostname !== 'string') return false;
-  let hostname = targetUrlOrHostname.toLowerCase().trim();
+  let hostname = targetUrlOrHostname.trim();
   try {
     if (hostname.includes('://')) {
       const parsed = new URL(hostname);
       if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.port) return false;
-      hostname = parsed.hostname.toLowerCase();
+      hostname = parsed.hostname;
     }
   } catch (e) { return false; }
-  const domains = ALLOWED_TARGET_DOMAINS.concat(extraAllowedDomains || []);
+  hostname = normalizeHostname(hostname);
+  const domains = ALLOWED_TARGET_DOMAINS.concat(extraAllowedDomains || [])
+    .map(normalizeHostname).filter(Boolean);
   return domains.some(apex => hostname === apex || hostname.endsWith('.' + apex));
 }
 
-function isAllowedProxyUrl(value, extraAllowedDomains = []) {
+function parseIpv4(hostname) {
+  const parts = String(hostname || '').split('.');
+  if (parts.length !== 4 || parts.some(part => !/^\d{1,3}$/.test(part))) return null;
+  const octets = parts.map(Number);
+  return octets.every(n => n >= 0 && n <= 255) ? octets : null;
+}
+
+function isUnsafeIpv4(octets) {
+  if (!octets) return false;
+  const [a, b, c, d] = octets;
+  return a === 0 || a === 10 || a === 127 || a >= 224
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && (b === 168 || (b === 0 && c <= 2) || (b === 88 && c === 99)))
+    || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
+    || (a === 203 && b === 0 && c === 113)
+    || (a === 255 && b === 255 && c === 255 && d === 255);
+}
+
+function parseIpv6(hostname) {
+  let value = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!value.includes(':') || value.includes('%')) return null;
+  const halves = value.split('::');
+  if (halves.length > 2) return null;
+  const parseHalf = half => half ? half.split(':') : [];
+  let left = parseHalf(halves[0]);
+  let right = parseHalf(halves[1] || '');
+  const convertV4 = groups => {
+    const last = groups[groups.length - 1];
+    if (!last || !last.includes('.')) return groups;
+    const octets = parseIpv4(last);
+    if (!octets) return null;
+    groups.splice(groups.length - 1, 1,
+      ((octets[0] << 8) | octets[1]).toString(16),
+      ((octets[2] << 8) | octets[3]).toString(16));
+    return groups;
+  };
+  left = convertV4(left); right = convertV4(right);
+  if (!left || !right) return null;
+  if (halves.length === 1) {
+    if (left.length !== 8) return null;
+  } else {
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    left = [...left, ...Array(missing).fill('0'), ...right];
+  }
+  if (left.length !== 8 || left.some(part => !/^[0-9a-f]{1,4}$/.test(part))) return null;
+  return left.map(part => parseInt(part, 16));
+}
+
+function isUnsafeIpv6(groups) {
+  if (!groups) return true;
+  // Only global-unicast 2000::/3 is considered, with special-purpose, transition,
+  // benchmark and documentation ranges excluded as well.
+  return (groups[0] & 0xe000) !== 0x2000
+    || (groups[0] === 0x2001 && groups[1] <= 0x01ff) // IETF special-purpose / Teredo / ORCHID
+    || (groups[0] === 0x2001 && groups[1] === 0x0db8) // documentation
+    || groups[0] === 0x2002 // 6to4 can encode private IPv4 destinations
+    || (groups[0] === 0x3fff && (groups[1] & 0xf000) === 0); // documentation 3fff::/20
+}
+
+function isUnsafePublicHostname(hostname) {
+  const host = normalizeHostname(hostname);
+  if (!host || host.includes('%')) return true;
+  const localSuffixes = ['localhost', 'local', 'localdomain', 'internal', 'home', 'lan', 'test', 'invalid', 'example', 'onion'];
+  if (localSuffixes.some(suffix => host === suffix || host.endsWith('.' + suffix))) return true;
+  if (!host.includes('.')) return true;
+  const ipv4 = parseIpv4(host);
+  if (ipv4) return isUnsafeIpv4(ipv4);
+  if (/^[0-9.]+$/.test(host)) return true; // malformed/legacy numeric IPv4 forms
+  if (host.includes(':')) return isUnsafeIpv6(parseIpv6(host));
+  return false;
+}
+
+function isSafePublicHttpsUrl(value) {
   try {
     const parsed = new URL(String(value || ''));
-    return ['http:', 'https:'].includes(parsed.protocol)
-      && !parsed.username && !parsed.password && !parsed.port
-      && isPermittedHost(parsed.hostname, extraAllowedDomains);
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port
+      && !isUnsafePublicHostname(parsed.hostname);
+  } catch (e) { return false; }
+}
+
+function isAllowedProxyUrl(value, extraAllowedDomains = [], extraAllowedHosts = []) {
+  try {
+    const parsed = new URL(String(value || ''));
+    if (!['http:', 'https:'].includes(parsed.protocol)
+        || parsed.username || parsed.password || parsed.port) return false;
+    if (isPermittedHost(parsed.hostname, extraAllowedDomains)) return true;
+    const hostname = normalizeHostname(parsed.hostname);
+    return parsed.protocol === 'https:' && !isUnsafePublicHostname(hostname)
+      && (extraAllowedHosts || []).some(host => normalizeHostname(host) === hostname);
   } catch (e) { return false; }
 }
 
@@ -112,15 +203,18 @@ async function readResponseJson(response, options = {}) {
   catch (e) { throw new Error('invalid upstream JSON'); }
 }
 
-async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, extraAllowedDomains = []) {
+async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, extraAllowedDomains = [], extraAllowedHosts = [], allowSafePublicHttpsRedirects = false) {
   let current;
   try {
     const parsed = new URL(String(target || ''));
     parsed.hash = '';
     current = parsed.href;
   } catch (e) { return { forbidden: true, url: String(target || '') }; }
-  if (!isAllowedProxyUrl(current, extraAllowedDomains)) return { forbidden: true, url: current };
+  if (!isAllowedProxyUrl(current, extraAllowedDomains, extraAllowedHosts)) return { forbidden: true, url: current };
 
+  const permittedHop = (value, hop) => hop > 0 && allowSafePublicHttpsRedirects
+    ? isSafePublicHttpsUrl(value)
+    : isAllowedProxyUrl(value, extraAllowedDomains, extraAllowedHosts);
   const seen = new Set();
   const deadline = Date.now() + Math.max(1, Number(ms) || 15000);
   const { method: requestedMethod, body: initialBody, headers: requestHeaders, ...requestOptions } = opts;
@@ -138,7 +232,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
 
   try {
     for (let hop = 0; hop <= 5; hop++) {
-      if (!isAllowedProxyUrl(current, extraAllowedDomains)) return { forbidden: true, url: current };
+      if (!permittedHop(current, hop)) return { forbidden: true, url: current };
       if (seen.has(current)) return { tooManyRedirects: true, url: current };
       seen.add(current);
       const remaining = deadline - Date.now();
@@ -153,7 +247,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
         signal: controller.signal,
       });
       const finalUrl = response.url || current;
-      if (!isAllowedProxyUrl(finalUrl, extraAllowedDomains)) {
+      if (!permittedHop(finalUrl, hop)) {
         await response.body?.cancel().catch(() => {});
         return { forbidden: true, url: finalUrl };
       }
@@ -170,7 +264,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
           return { forbidden: true, url: location };
         }
         await response.body?.cancel().catch(() => {});
-        if (!isAllowedProxyUrl(next, extraAllowedDomains)) return { forbidden: true, url: next };
+        if (!permittedHop(next, hop + 1)) return { forbidden: true, url: next };
         if (hop === 5) return { tooManyRedirects: true, url: next };
 
         const previousOrigin = new URL(current).origin;
@@ -199,6 +293,6 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
 }
 
 module.exports = {
-  ALLOWED_TARGET_DOMAINS, isPermittedHost, isAllowedProxyUrl, fetchAllowed,
+  ALLOWED_TARGET_DOMAINS, isPermittedHost, isAllowedProxyUrl, isSafePublicHttpsUrl, fetchAllowed,
   readResponseText, readResponseJson, DEFAULT_BODY_MAX_BYTES,
 };

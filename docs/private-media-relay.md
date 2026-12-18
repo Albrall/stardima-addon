@@ -1,0 +1,34 @@
+# Uqload private media relay
+
+This branch adds a Deno Deploy relay for Uqload resolution and media delivery. Catalog and metadata requests remain on the Cloudflare Worker. The relay bundle reuses the same embed parser and public-URL guard as the Worker.
+
+## Routes and trust model
+
+- `GET /relay/v1/resolve?u=<base64url-embed>` is server-to-server only and requires `Authorization: Bearer <STARDIMA_PROXY_SECRET>`. It returns only a validated `https` HLS/MP4 URL and rejects Uqload's `/taunt/promo/` media.
+- `GET /relay/v1/embed?t=<ticket>` requires a short-lived HMAC ticket scoped to an allowlisted Uqload/strema embed URL. It resolves the embed and returns an HLS playlist or a signed MP4 redirect.
+- `GET|HEAD /relay/v1/media?t=<ticket>` requires an HMAC ticket scoped to one HTTPS media URL and its source Referer. It forwards `Range`, preserves `206`/`Content-Range`, and rewrites nested HLS resources to new scoped tickets.
+- The public media routes do not accept a raw target URL. Invalid, expired, wrong-kind, or modified tickets are rejected before an upstream fetch. The shared secret is never put in a playlist or URL.
+- Tickets expire after one hour. Redirects and every HLS media URI are checked; credentials, custom ports, non-HTTPS media, private/local IPs, and promo paths are rejected. Diagnostics log hostnames and error classes only, never complete URLs or tokens.
+
+## Required configuration
+
+Use one high-entropy value of at least 32 characters for both services. Generate it outside the repository (for example, with a secure password manager or `openssl rand -hex 32`) and never commit it or paste it into chat.
+
+1. Deploy the relay bundle to the existing Deno Deploy project with `DENO_DEPLOY_TOKEN=… sh deploy/deno/deploy.sh`. The script rebuilds `worker-addon.js`, builds the private `relay-addon.js`, and deploys the combined Deno entry point. Verify the project's actual public HTTPS origin in Deno Deploy; do not assume its hostname from the project slug.
+2. In Deno Deploy, set secret `STARDIMA_PROXY_SECRET` to the shared value and set non-secret variable `STARDIMA_RELAY_URL` to the service's own public HTTPS origin (scheme and host only; no path, query or fragment).
+3. On the Cloudflare add-on Worker, set secret `STARDIMA_PROXY_SECRET` to exactly the same value and set the same non-secret `STARDIMA_RELAY_URL` origin.
+4. Configure the isolated test Worker separately before live validation. Do not put the secret in `wrangler.toml`, source code, workflow logs, request URLs, or reports.
+5. Test the private resolve route from the Worker and then test `/proxy/embed.m3u8` and its first HLS segment. An absent/short secret disables Relay use; the private Deno endpoints return 503 until configured.
+
+The deployment token and service secret are not required to run the local deterministic test suite. This repository change does **not** prove the Deno service has been deployed or configured; that needs a live Deno/Cloudflare deployment and a real playback check.
+
+## Local checks
+
+```sh
+npm run build
+node src/build-relay.js deno-upload/relay-addon.js
+node --check deno-upload/relay-addon.js
+npm test
+```
+
+`tools/playback-integration-test.js` mocks the Worker↔Relay contract, HMAC ticket validation, an HLS manifest, and a segment response. It is not evidence that Uqload currently returns a real HLS stream or that Nuvio can decode it.

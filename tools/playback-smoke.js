@@ -6,16 +6,19 @@ import { writeFileSync } from 'node:fs';
 import { createDecipheriv } from 'node:crypto';
 const require = createRequire(import.meta.url);
 const { probeMedia } = require('../src/lib/media-probe.js');
-const { ALLOWED_TARGET_DOMAINS } = require('../src/lib/safe-fetch.js');
+const { ALLOWED_TARGET_DOMAINS, isSafePublicHttpsUrl, fetchAllowed } = require('../src/lib/safe-fetch.js');
 const { UA, mediaRequestHeaders } = require('../src/lib/hosts.js');
 const base = (process.env.ADDON_URL || '').replace(/\/$/, '');
 if (!/^https?:\/\//.test(base)) throw new Error('Set ADDON_URL to the instance being validated');
 // Dima direct-media URLs use this CDN rather than the Worker proxy's allowlist.
 // Keep it explicit so the smoke probe can test those URLs without widening the addon proxy.
-const allowedHosts = [...new Set([new URL(base).hostname, ...ALLOWED_TARGET_DOMAINS, 'site.word.tn'])];
-const report = { checkedAt: new Date().toISOString(), addon: base, samples: [], targetEpisode: null, limitations: [
+const addonOrigin = new URL(base).origin;
+const relayUrl = process.env.STARDIMA_RELAY_URL ? new URL(process.env.STARDIMA_RELAY_URL) : null;
+const allowedHosts = [...new Set([new URL(base).hostname, ...(relayUrl ? [relayUrl.hostname] : []), ...ALLOWED_TARGET_DOMAINS, 'site.word.tn'])];
+const report = { checkedAt: new Date().toISOString(), addon: base, samples: [], targetEpisode: null, dynamicCdnSample: null, limitations: [
   'Media bytes and byte seeking only; no Nuvio device/decoder playback test.',
   'The target series/season/episode metadata is checked, but media bytes do not prove the underlying video or dub matches that metadata.',
+  'A passing proxyHeaders contract check does not establish that Nuvio applies Referer/Origin to every HLS segment; validate on the target Nuvio version/device.',
 ] };
 const get = async path => {
   const start = performance.now();
@@ -122,11 +125,14 @@ function sniffMediaFormat(bytes) {
   return null;
 }
 
-function safeMediaUrl(value) {
-  const url = new URL(String(value || ''));
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port
-      || !allowedHosts.some(domain => url.hostname === domain || url.hostname.endsWith('.' + domain))) {
-    throw new Error('Media request target is outside the smoke-test host allowlist');
+function safeMediaUrl(value, parent = base) {
+  const url = new URL(String(value || ''), parent);
+  if (url.origin === addonOrigin) return url.href;
+  if (!isSafePublicHttpsUrl(url.href)) {
+    throw new Error('Media request target is outside the smoke-test public-host guard');
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) {
+    throw new Error('Media request target violates HTTPS/authority checks');
   }
   return url.href;
 }
@@ -143,7 +149,16 @@ async function fetchBytes(url, headers, limit, timeoutMs, range) {
   const target = safeMediaUrl(url);
   const requestHeaders = { ...headers };
   if (range) requestHeaders.Range = range;
-  const response = await fetch(target, { signal: AbortSignal.timeout(timeoutMs), headers: requestHeaders });
+  const signal = AbortSignal.timeout(timeoutMs);
+  let response;
+  if (new URL(target).origin === addonOrigin) {
+    response = await fetch(target, { signal, headers: requestHeaders });
+  } else {
+    const hostname = new URL(target).hostname;
+    const fetched = await fetchAllowed(target, { signal, headers: requestHeaders }, timeoutMs, fetch, [], [hostname], true);
+    if (fetched.forbidden || fetched.tooManyRedirects) throw new Error('Media redirect rejected by public-host guard');
+    response = fetched.response;
+  }
   if (!response.ok) {
     let detail = '';
     try { detail = sanitizeDiagnostic(new TextDecoder().decode(await readWithLimit(response.clone(), 1024))); } catch {}
@@ -300,6 +315,55 @@ async function checkTargetEpisode() {
   } catch (error) { row.error = error.message; }
   console.log(`::${row.ok ? 'notice' : 'error'} title=Target episode::${JSON.stringify(row)}`);
 }
+async function checkDynamicCdnSample() {
+  const id = 'stardima:6b1d761cd81c5:107729';
+  const row = { id, ok: false, expectedPlaylistRoute: '/proxy/embed.m3u8' };
+  report.dynamicCdnSample = row;
+  try {
+    const { data } = await get('/stream/series/' + encodeURIComponent(id) + '.json');
+    const candidate = (data.streams || []).find(stream => {
+      if (!stream.url) return false;
+      try { return new URL(stream.url, base).pathname === '/proxy/embed.m3u8'; }
+      catch { return false; }
+    });
+    if (!candidate) throw new Error('No /proxy/embed.m3u8 stream row was returned for the target loop');
+    row.sourceName = candidate.name || 'unnamed';
+    const headers = candidate.behaviorHints?.proxyHeaders?.request || {};
+    let current = safeMediaUrl(candidate.url);
+    let segmentUrl = null;
+    let playlistBody = '';
+    for (let depth = 0; depth < 4; depth++) {
+      const fetched = await fetchBytes(current, headers, 1024 * 1024, 25000);
+      row.playlistStatus = fetched.response.status;
+      row.playlistContentType = fetched.response.headers.get('content-type') || '';
+      row.playlistRoute = new URL(current).pathname;
+      playlistBody = new TextDecoder().decode(fetched.bytes);
+      if (!playlistBody.trimStart().startsWith('#EXTM3U')) throw new Error('Proxy response is not an HLS playlist');
+      const lines = playlistBody.split(/\r?\n/).map(line => line.trim());
+      const next = lines.find(line => line && !line.startsWith('#'));
+      if (!next) throw new Error('HLS playlist has no child playlist or media segment');
+      const resolved = safeMediaUrl(new URL(next, fetched.response.url || current).href);
+      if (lines.some(line => line.startsWith('#EXT-X-STREAM-INF')) || /\.m3u8(?:\?|$)/i.test(resolved)) {
+        current = resolved;
+        continue;
+      }
+      segmentUrl = resolved;
+      break;
+    }
+    if (!segmentUrl) throw new Error('No media segment found within four HLS playlist levels');
+    const segment = new URL(segmentUrl);
+    row.segmentRoute = segment.pathname;
+    row.segmentUsesProxy = segment.pathname === '/proxy' || segment.pathname.startsWith('/proxy/');
+    if (!row.segmentUsesProxy) throw new Error('First HLS segment did not route through /proxy');
+    const fetchedSegment = await fetchBytes(segmentUrl, headers, 65536, 20000, 'bytes=0-2047');
+    row.segmentStatus = fetchedSegment.response.status;
+    row.segmentBytes = fetchedSegment.bytes.byteLength;
+    if (![200, 206].includes(row.segmentStatus) || !row.segmentBytes) throw new Error('First proxied media segment returned no bytes');
+    row.ok = true;
+  } catch (error) { row.error = sanitizeDiagnostic(error.message); }
+  console.log(`::${row.ok ? 'notice' : 'error'} title=Dynamic CDN proxy sample::${JSON.stringify(row)}`);
+}
+
 async function check(id, source) {
   const row = { id, source, ok: false };
   report.samples.push(row);
@@ -321,12 +385,16 @@ async function check(id, source) {
     const b = await get('/stream/series/' + encodeURIComponent(first.id) + '.json');
     row.coldStreamMs = a.ms; row.warmStreamMs = b.ms;
     const streamRows = b.data.streams || [];
-    if (source === 'dima-first') {
-      if (!/ديما تون/i.test(streamRows[0]?.name || '')) throw new Error('Eligible mapped episode did not list Dima first');
-      row.stardimaAlternativeAvailable = streamRows.some(s => s.url && !/ديما تون|jcartoon/i.test(s.name || ''));
-      if (!row.stardimaAlternativeAvailable) throw new Error('Mapped episode did not retain a Stardima alternative');
+    if (source === 'dima-backup') {
+      const dimaIndex = streamRows.findIndex(s => /ديما تون/i.test(s.name || '') && s.url);
+      const stardimaIndex = streamRows.findIndex(s => s.url && !/ديما تون|jcartoon/i.test(s.name || ''));
+      row.dimaBackupAvailable = dimaIndex >= 0;
+      row.stardimaAlternativeAvailable = stardimaIndex >= 0;
+      row.dimaFollowsStardima = dimaIndex > stardimaIndex;
+      if (!row.stardimaAlternativeAvailable) throw new Error('Mapped episode did not retain a playable Stardima alternative');
+      if (dimaIndex >= 0 && !row.dimaFollowsStardima) throw new Error('Dima option appeared before Stardima playback options');
     }
-    const streams = streamRows.filter(s => s.url && (source !== 'dima-first' || /ديما تون/i.test(s.name || '')));
+    const streams = streamRows.filter(s => s.url && (source !== 'dima-backup' || /ديما تون/i.test(s.name || '')));
     if (!streams.length) throw new Error('No playable stream rows');
     let tested = null;
     for (const s of streams.slice(0, 3)) {
@@ -359,14 +427,15 @@ try {
   const { data: manifest } = await get('/manifest.json');
   if (!manifest.catalogs?.some(c => c.id === 'dimatoon')) throw new Error('Dima shelf missing');
   await checkTargetEpisode();
+  await checkDynamicCdnSample();
   await check('dimatoon-digimon-adventure-part-1', 'dima');
   await check('dimatoon-football-heroes-part-1', 'dima');
   await check('dimanative-22', 'dima-native');
   await check('dimanative-196', 'dima-native');
-  await check('stardima:video-98', 'dima-first');
+  await check('stardima:video-98', 'dima-backup');
 } catch (e) { report.error = e.message; }
 report.ok = !report.error && report.samples.length === 5 && report.samples.every(s => s.ok)
-  && report.targetEpisode?.lulustreamOk === true;
+  && report.targetEpisode?.lulustreamOk === true && report.dynamicCdnSample?.ok === true;
 // Never save or log signed playback URLs or proxy headers.
 writeFileSync('playback-smoke-report.json', JSON.stringify(report, null, 2) + '\n');
 console.log(report.ok ? 'PASS: sampled media, seeking and next-episode hints' : 'FAIL: inspect playback-smoke-report.json');
