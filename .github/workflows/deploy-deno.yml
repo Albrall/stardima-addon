@@ -41,15 +41,14 @@ jobs:
 
       - name: Build and verify Deno Relay upload tree
         run: |
+          set -eu
           node --check deploy/deno/main.js
-          rm -rf deno-upload
-          mkdir -p deno-upload/src
-          cp worker-addon.js deno-upload/
-          node src/build-relay.js deno-upload/relay-addon.js
-          cp deploy/deno/main.js deno-upload/src/main.js
-          test -f deno-upload/src/main.js
-          node --check deno-upload/src/main.js
-          node --check deno-upload/relay-addon.js
+          sh -n deploy/deno/deploy.sh
+          sh -n deploy/deno/prepare-upload.sh
+          UPLOAD_DIR=$(mktemp -d "$RUNNER_TEMP/stardima-deno-upload.XXXXXX")
+          sh deploy/deno/prepare-upload.sh "$UPLOAD_DIR"
+          node --check "$UPLOAD_DIR/src/main.js"
+          node --check "$UPLOAD_DIR/relay-addon.js"
 
       - name: Setup Deno CLI
         uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
