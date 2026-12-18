@@ -8,7 +8,7 @@
 const stardima = require('./stardima');
 const { probeMedia } = require('./media-probe');
 const { withTimeout, mapLimit } = require('./async-tools');
-const { fetchAllowed, isAllowedProxyUrl, readResponseText, readResponseJson } = require('./safe-fetch');
+const { fetchAllowed, isAllowedProxyUrl, isSafePublicHttpsUrl, readResponseText, readResponseJson } = require('./safe-fetch');
 const { resolveHost, unwrapEmbed, UA, mediaRequestHeaders } = require('./hosts');
 
 function decodeEntities(s) {
@@ -118,18 +118,14 @@ async function getMovieServers(slug) {
   return { blocked: false, servers, pending, watch_url: watchUrl };
 }
 
-// Host order, measured on Deno Deploy after the move off Cloudflare (2026-10-12).
-// Uqload is first: it answers 12/12 once the strema.top wrapper is unwrapped, and it
-// is the host our per-work quality figures were measured on, so the badge is honest.
-// Mixdrop is a close second (direct mp4). The rest have never answered for us.
-const HOST_PRIORITY = [
-  [/uqload|strema\.top/i, 0], [/mixdrop/i, 1], [/vidlo|videobin|vidbom|doodstream|streamsb|upstream/i, 2],
-  [/lulustream|luluvdo/i, 3], [/savefiles/i, 4], [/hgcloud|streamhg/i, 5], [/goodstream/i, 6],
-];
+// No provider gets a static win from the old October edge sample. Until the new
+// post-Relay live report is available, preserve Stardima's own source order; live
+// per-episode media verification below promotes hosts that actually return bytes.
+const HOST_PRIORITY = [];
 function hostRank(srv) {
   const s = (srv && ((srv.name || '') + ' ' + (srv.embedUrl || ''))) || '';
   for (const [re, r] of HOST_PRIORITY) if (re.test(s)) return r;
-  return 7;
+  return 0;
 }
 // Per-episode health memory. Static host priority is only an initial preference;
 // verification never leaks success or signed media URLs between episodes.
@@ -163,7 +159,7 @@ async function verifyServer(srv, ms = 9000) {
     if (attempt) await new Promise((r) => setTimeout(r, 600));
     let r = null;
     try { r = await resolveHost(srv.embedUrl); } catch (e) { r = null; }
-    if (!r || !r.url) continue;
+    if (!r || !r.url || !isSafePublicHttpsUrl(r.url)) continue;
     // Uqload can resolve to a short taunt/promo HLS asset rather than the upload.
     // Never treat that teaser as the requested episode.
     if (/uqload|strema\.top/i.test((srv.name || '') + ' ' + (srv.embedUrl || ''))

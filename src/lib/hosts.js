@@ -4,7 +4,7 @@
 // search the unpacked + raw HTML for an HLS (.m3u8) or progressive (.mp4) URL.
 
 const { unpackAll } = require('./unpacker');
-const { fetchAllowed, readResponseText } = require('./safe-fetch');
+const { fetchAllowed, isSafePublicHttpsUrl, readResponseText } = require('./safe-fetch');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
@@ -135,9 +135,9 @@ function pick(cand, referer) {
   // Some Uqload pages expose the short promo playlist alongside the real source.
   // Prefer a non-promo candidate; if only the promo exists, report no stream rather
   // than letting callers mistake the ad for the episode.
-  const hls = cand.m3u8.find((url) => !isUqloadPromoUrl(url));
+  const hls = cand.m3u8.find((url) => isSafePublicHttpsUrl(url) && !isUqloadPromoUrl(url));
   if (hls) return { url: hls, type: 'hls', referer };
-  const mp4 = cand.mp4.find((url) => !isUqloadPromoUrl(url));
+  const mp4 = cand.mp4.find((url) => isSafePublicHttpsUrl(url) && !isUqloadPromoUrl(url));
   if (mp4) return { url: mp4, type: 'mp4', referer };
   return null;
 }

@@ -16,7 +16,7 @@ const {
 const { getServers, getMovieServers, orderServers, serverHealth, serverResolved } = __req("lib/resolver.js");
 const { resolveHost, unwrapEmbed, UA, mediaRequestHeaders } = __req("lib/hosts.js");
 const {
-  isPermittedHost, isAllowedProxyUrl, fetchAllowed, readResponseText, readResponseJson,
+  isPermittedHost, isAllowedProxyUrl, isSafePublicHttpsUrl, fetchAllowed, readResponseText, readResponseJson,
 } = __req("lib/safe-fetch.js");
 const { withTimeout, mapLimit, LruCache } = __req("lib/async-tools.js");
 
@@ -26,7 +26,9 @@ const NAME = 'كرتون زمان';
 //   Streamhg/Savefiles failed on the tested samples (not a host-wide verdict)
 // Lulustream's old 403 was measured without the Origin header its CDN expects;
 // do not keep that stale result as a host-level dead label.
-const DEAD_FROM_EDGE = /savefiles|hgcloud|streamhg/i;
+// Reset stale pre-Relay edge labels; no host is marked dead until this branch's
+// live sample report is available. Episode probes still mark real failures.
+const DEAD_FROM_EDGE = null;
 const VERSION = "3.14.2";
 const ID = 'community.stardima';
 const CHUNK_SIZE = 450; // items per chunked catalog
@@ -170,6 +172,78 @@ function unb64url(str) {
   const bin = atob(b + '='.repeat((4 - (b.length % 4)) % 4));
   const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
   return new TextDecoder().decode(bytes);
+}
+function b64urlBytes(bytes) {
+  let bin = ''; for (const byte of bytes) bin += String.fromCharCode(byte);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+async function routeTokenSignature(payload, secret) {
+  if (!secret || !globalThis.crypto?.subtle) throw new Error('proxy signing secret unavailable');
+  const key = await globalThis.crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(String(secret)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  return b64urlBytes(new Uint8Array(await globalThis.crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload))));
+}
+async function signRouteToken(claims, secret, ttlSeconds = 3600) {
+  const payload = b64url(JSON.stringify({ v: 1, ...claims, exp: Math.floor(Date.now() / 1000) + ttlSeconds }));
+  return payload + '.' + await routeTokenSignature(payload, secret);
+}
+function equalConstantTime(left, right) {
+  const a = String(left || ''), b = String(right || '');
+  let diff = a.length ^ b.length;
+  const limit = Math.max(a.length, b.length);
+  for (let i = 0; i < limit; i++) diff |= (a.charCodeAt(i % (a.length || 1)) || 0) ^ (b.charCodeAt(i % (b.length || 1)) || 0);
+  return diff === 0;
+}
+async function verifyRouteToken(token, secret, kind) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const expected = await routeTokenSignature(parts[0], secret);
+    if (!equalConstantTime(expected, parts[1])) return null;
+    const claims = JSON.parse(unb64url(parts[0]));
+    const now = Math.floor(Date.now() / 1000);
+    if (!claims || claims.v !== 1 || claims.kind !== kind || !Number.isSafeInteger(claims.exp)
+        || claims.exp <= now || claims.exp > now + 2 * 60 * 60) return null;
+    return claims;
+  } catch (e) { return null; }
+}
+function normalizedMediaUrl(value) {
+  try {
+    const parsed = new URL(String(value || ''));
+    parsed.hash = '';
+    return parsed.href;
+  } catch (e) { return null; }
+}
+async function proxiedRawScoped(origin, targetUrl, referer, secret) {
+  const target = normalizedMediaUrl(targetUrl);
+  if (!target || !isSafePublicHttpsUrl(target)) throw new Error('unsafe media host');
+  if (!secret) {
+    if (!isAllowedProxyUrl(target)) throw new Error('dynamic media proxy signing is not configured');
+    return proxiedRaw(origin, target, referer);
+  }
+  const token = await signRouteToken({ kind: 'proxy-media', target, referer: String(referer || '') }, secret);
+  return `${origin}/proxy?u=${b64url(target)}&r=${b64url(referer || '')}&s=${encodeURIComponent(token)}`;
+}
+async function rewriteM3u8Scoped(playlistText, playlistUrl, referer, origin, secret) {
+  const lines = String(playlistText).split(/\r?\n/);
+  const out = [];
+  for (let line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') && !/URI="[^"]+"/.test(line)) { out.push(line); continue; }
+    if (trimmed.startsWith('#')) {
+      const matches = [...line.matchAll(/URI="([^"]+)"/g)];
+      let cursor = 0, rewritten = '';
+      for (const match of matches) {
+        rewritten += line.slice(cursor, match.index);
+        const target = new URL(match[1], playlistUrl).href;
+        rewritten += `URI="${await proxiedRawScoped(origin, target, referer, secret)}"`;
+        cursor = match.index + match[0].length;
+      }
+      out.push(rewritten + line.slice(cursor));
+    } else out.push(await proxiedRawScoped(origin, new URL(trimmed, playlistUrl).href, referer, secret));
+  }
+  return out.join('\n');
 }
 async function fetchT(target, opts, ms) {
   try { return await fetch(target, { ...opts, signal: AbortSignal.timeout(ms || 15000) }); }
@@ -786,8 +860,8 @@ function dimaStreams(slug, season, episode) {
   const u = sea != null && ep != null ? dimaEpisode(slug, sea, ep) : null;
   if (!u) return [];
   return [{
-    name: 'ديما تون · مباشر — أساسي مؤقتًا',
-    title: `الجزء ${sea} الحلقة ${ep} — رابط ديما تون`,
+    name: 'ديما تون · مباشر — خيار احتياطي',
+    title: `الجزء ${sea} الحلقة ${ep} — خيار إضافي من ديما تون بعد مصادر ستارديما`,
     url: u,
     behaviorHints: { notWebReady: true, bingeGroup: 'dimatoon-primary|' + slug, filename: `dimatoon-${slug}-S${String(sea).padStart(2, '0')}E${String(ep).padStart(2, '0')}.mp4` },
   }];
@@ -1043,9 +1117,9 @@ async function buildManifest(url) {
   const sN = sList.length + jcStandalone('series').length + dimaUnifiedCards(url.origin).length;
   const mN = mList.length + jcStandalone('movies').length;
   const catalogs = [
-    { id: 'dimatoon', type: 'series', name: '📺 ديما تون — المسلسلات (الأساسي مؤقتًا)', extra: searchExtra },
     ...series,
     ...movies,
+    { id: 'dimatoon', type: 'series', name: '📺 ديما تون — المسلسلات (مصدر إضافي)', extra: searchExtra },
   ].map((catalog) => ({
       ...catalog,
       // Nuvio advances skip by the previous response length. Keep this in sync
@@ -1054,7 +1128,7 @@ async function buildManifest(url) {
     }));
   return {
     id: ID, version: VERSION, name: NAME,
-    description: 'كتالوج ديما تون أولًا مؤقتًا؛ كتالوجات ستارديما اختيارية — فهرس محفوظ: ' + sN + ' مسلسل و' + mN + ' فيلم.',
+    description: 'كتالوج ستارديما أساسي، وديما تون مصدر إضافي — فهرس محفوظ: ' + sN + ' مسلسل و' + mN + ' فيلم.',
     logo: `${url.origin}/logo.png`,
     background: `${url.origin}/background.svg`,
     resources: ['catalog', 'meta', 'stream'], types: ['series', 'movie'],
@@ -1303,9 +1377,60 @@ function playbackUnavailable(reason, origin) {
       'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS,
     } });
 }
+function relaySettings(env) {
+  const secret = String((env && env.STARDIMA_PROXY_SECRET) || '');
+  if (secret.length < 32) return null;
+  try {
+    const parsed = new URL(String((env && env.STARDIMA_RELAY_URL) || ''));
+    if (!isSafePublicHttpsUrl(parsed.origin) || parsed.pathname !== '/' || parsed.search || parsed.hash) return null;
+    return { base: parsed.origin, secret };
+  } catch (e) { return null; }
+}
+function isUqloadEmbedUrl(embedUrl) {
+  try {
+    const inner = unwrapEmbed(embedUrl);
+    if (new URL(embedUrl).protocol !== 'https:' || new URL(inner).protocol !== 'https:') return false;
+    const host = new URL(inner).hostname.toLowerCase();
+    const uqloadHost = /^(?:[a-z0-9-]+\.)*uqload\.(?:to|co|io|ws|vc|is|com)$/.test(host);
+    const wrapperHost = /^(?:[a-z0-9-]+\.)*strema\.top$/.test(host);
+    return (uqloadHost || wrapperHost) && isPermittedHost(embedUrl) && isPermittedHost(inner);
+  } catch (e) { return false; }
+}
+function isSafeResolvedMedia(value) {
+  return isSafePublicHttpsUrl(value);
+}
+async function resolveViaRelay(embedUrl, env) {
+  const settings = relaySettings(env);
+  if (!settings || !isUqloadEmbedUrl(embedUrl)) return null;
+  try {
+    const response = await fetch(`${settings.base}/relay/v1/resolve?u=${encodeURIComponent(b64url(embedUrl))}`, {
+      headers: { Authorization: 'Bearer ' + settings.secret, Accept: 'application/json' },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (!data || !['hls', 'mp4'].includes(data.type) || !isSafeResolvedMedia(data.url)
+        || /\/taunt\/promo\//i.test(data.url)) return null;
+    let referer = 'https://uqload.vc/';
+    try {
+      const refUrl = new URL(String(data.referer || referer));
+      if (refUrl.protocol === 'https:' && isPermittedHost(refUrl.href)) referer = refUrl.origin + '/';
+    } catch (e) { /* use the fixed Uqload referer */ }
+    return { url: normalizedMediaUrl(data.url), type: data.type, referer };
+  } catch (e) { return null; }
+}
+async function relayEmbedUrl(embedUrl, env) {
+  const settings = relaySettings(env);
+  if (!settings || !isUqloadEmbedUrl(embedUrl)) return null;
+  try {
+    const token = await signRouteToken({ kind: 'relay-embed', embed: String(embedUrl) }, settings.secret);
+    return `${settings.base}/relay/v1/embed?t=${encodeURIComponent(token)}`;
+  } catch (e) { return null; }
+}
 
-async function handleRequest(url, req, ctx) {
+async function handleRequest(url, req, ctx, env) {
   _ctx = ctx || _ctx;
+  env = env || _env;
   let path = url.pathname;
   if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
   if (path.endsWith('.json')) path = path.slice(0, -5);
@@ -2103,16 +2228,17 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           const marks = qh ? ' · ' + arabicNum(qh) + 'p' : '';
           let direct = null;
           try {
-            direct = await withTimeout(resolveHost(srv.embedUrl), 4500, null);
+            direct = await withTimeout(resolveViaRelay(srv.embedUrl, env), 4500, null);
+            if (!direct) direct = await withTimeout(resolveHost(srv.embedUrl), 4500, null);
           } catch (e) { direct = null; }
           if (direct && direct.url && ['hls', 'mp4'].includes(direct.type)
-              && isAllowedProxyUrl(direct.url) && !/\/taunt\/promo\//i.test(direct.url)) {
+              && isSafePublicHttpsUrl(direct.url) && !/\/taunt\/promo\//i.test(direct.url)) {
             const requestHeaders = mediaRequestHeaders(direct.referer || 'https://uqload.vc/', {
               'User-Agent': UA, Accept: '*/*',
             });
             rows.push({
-              name: srv.name + marks + ' · مباشر تجريبي',
-              title: (t.label ? t.label + ' · ' : '') + 'Uqload مباشر تجريبي مع Referer المصدر؛ بدون بروكسي وسائط، وقد يختلف الدعم حسب مشغل Nuvio',
+              name: srv.name + marks + ' · مباشر مع الترويسات',
+              title: (t.label ? t.label + ' · ' : '') + 'رابط مباشر — Referer وOrigin من المصدر قبل خيار البروكسي',
               url: direct.url,
               behaviorHints: {
                 notWebReady: true,
@@ -2122,15 +2248,32 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
               },
             });
           }
-          rows.push({
-            name: srv.name + marks + ' · فتح خارجي',
-            title: (t.label ? t.label + ' · ' : '') + 'صفحة Uqload الأصلية كخيار احتياطي',
-            externalUrl: realUrl || srv.embedUrl,
-          });
+          const relayUrl = await relayEmbedUrl(srv.embedUrl, env);
+          if (relayUrl) {
+            rows.push({
+              name: srv.name + marks + ' · Relay احتياطي',
+              title: (t.label ? t.label + ' · ' : '') + 'بروكسي وسائط خارج Cloudflare مع رابط موقّع ومقيّد بالمصدر',
+              url: relayUrl,
+              behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
+            });
+          } else {
+            rows.push({
+              name: srv.name + marks + ' · سحابي',
+              title: (t.label ? t.label + ' · ' : '') + 'إعادة حل وقت التشغيل عبر Worker؛ مقيّد بالمضيف والتوقيع للـCDN الديناميكي',
+              url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}`,
+              behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
+            });
+            rows.push({
+              name: srv.name + marks + ' · فتح خارجي',
+              title: (t.label ? t.label + ' · ' : '') + 'صفحة Uqload الأصلية كخيار أخير',
+              externalUrl: realUrl || srv.embedUrl,
+            });
+          }
           continue;
         }
         if (health === 'bad') { failed.push(srv); continue; }
-        const edgeDead = health !== 'ok' && DEAD_FROM_EDGE.test((srv.name || '') + ' ' + (realUrl || ''));
+        const edgeDead = !!DEAD_FROM_EDGE && health !== 'ok'
+          && DEAD_FROM_EDGE.test((srv.name || '') + ' ' + (realUrl || ''));
         const bits = [];
         if (t.label) bits.push(t.label);
         if (edgeDead) bits.push('قد لا يعمل');
@@ -2142,7 +2285,8 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         const resolved = serverResolved(srv);
         const baseName = srv.name + (marks.length ? ' · ' + marks.join(' · ') : '');
         const baseTitle = bits.length ? bits.join(' · ') : (srv.is_vip ? 'VIP' : srv.name);
-        if (resolved && resolved.url) {
+        if (resolved && resolved.url && isSafePublicHttpsUrl(resolved.url)
+            && !/\/taunt\/promo\//i.test(resolved.url)) {
           const requestHeaders = mediaRequestHeaders(resolved.referer, { 'User-Agent': UA, Accept: '*/*' });
           rows.push({
             name: baseName + ' · مباشر',
@@ -2185,7 +2329,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     for (const rows of targetRows) collected.push(...rows);
     // Prefer Dima only when the audited title mapping and exact part/episode exist.
     // Otherwise this stays empty and the usual Stardima/JCartoon order is unchanged.
-    let dimaPrimary = [];
+    let dimaBackup = [];
     try {
       if (type === 'series') {
         const mm = await seriesMeta(slug);
@@ -2193,7 +2337,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         // Inferred listing-order seasons are for display only. Dima linking requires
         // an explicit season label and both exact coordinates from the source metadata.
         if (v && v.seasonExplicit === true && v.season != null && v.episode != null) {
-          dimaPrimary = dimaStreams(slug, v.season, v.episode);
+          dimaBackup = dimaStreams(slug, v.season, v.episode);
         }
       }
     } catch (e) { /* no eligible Dima source for this episode */ }
@@ -2205,10 +2349,10 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     const directFast = collected.filter((s) => (s.name || '').includes('مباشر') && !luluRows.has(s));
     const externalLinks = collected.filter((s) => !!s.externalUrl && !s.url);
     const cloudFallback = collected.filter((s) => !(s.name || '').includes('مباشر') && !s.externalUrl && !luluRows.has(s));
-    // Dima is listed first only for an audited exact-title mapping with a matching
-    // source coordinate; keep all Stardima/JCartoon alternatives directly behind it.
-    // Lulustream's in-app HLS proxy stays ahead of its header-bearing direct URL.
-    const finalStreams = [...dimaPrimary, ...luluProxy, ...directFast, ...luluDirect, ...cloudFallback, ...jcFirst, ...externalLinks];
+    // Stardima's resolved direct links lead. Every direct URL with a successful
+    // resolution precedes its cloud/Relay alternative; Dima remains an explicit
+    // backup after Stardima/JCartoon options, never the temporary primary.
+    const finalStreams = [...directFast, ...luluDirect, ...cloudFallback, ...luluProxy, ...jcFirst, ...dimaBackup, ...externalLinks];
     if (!finalStreams.length) return playbackUnavailable(sourceUnavailable ? 'source_unavailable' : 'no_sources', url.origin);
     return streamJson({ streams: finalStreams });
   }
@@ -2219,8 +2363,15 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
   if (path === '/proxy/embed' || path === '/proxy/embed.m3u8') {
     const embedUrl = unb64url(url.searchParams.get('u') || '');
     if (!embedUrl) return textResponse('missing embed', 400);
-    if (!isPermittedHost(embedUrl) || !isPermittedHost(unwrapEmbed(embedUrl))) return textResponse('forbidden embed domain', 403);
+    if (!isPermittedHost(embedUrl) || !isPermittedHost(unwrapEmbed(embedUrl))) {
+      console.warn('[proxy/embed] rejected embed host', safeTargetHost(unwrapEmbed(embedUrl)));
+      return textResponse('forbidden embed domain', 403);
+    }
     const origin = url.origin;
+    const relayLocation = await relayEmbedUrl(embedUrl, env);
+    if (relayLocation) return new Response(null, { status: 307, headers: {
+      Location: relayLocation, 'Cache-Control': 'no-store', ...CORS_HEADERS,
+    } });
     let lastStatus = 0;
     // Hosts refuse in bursts: hammering them four times in the same second never
     // helps, so the retries are spread out instead.
@@ -2230,37 +2381,48 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       try {
         const r = await resolveHost(embedUrl);
         if (!r || !r.url) { lastStatus = 404; continue; }
-        if (!isAllowedProxyUrl(r.url)) return textResponse('forbidden resolved target', 403);
+        if (!isSafePublicHttpsUrl(r.url)) {
+          console.warn('[proxy/embed] rejected resolved media host', safeTargetHost(r.url));
+          return textResponse('forbidden resolved target', 403);
+        }
+        const mediaHost = safeTargetHost(r.url);
         if (r.type === 'hls') {
           const fetched = await fetchAllowed(r.url, {
             headers: mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' }),
-          }, 12000);
-          if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
+          }, 12000, fetch, [], [mediaHost], true);
+          if (fetched.forbidden) {
+            console.warn('[proxy/embed] rejected redirect host', safeTargetHost(fetched.url));
+            return textResponse('forbidden redirect destination', 403);
+          }
           if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
           const up = fetched.response;
           lastStatus = up.status;
           if (!up.ok) continue; // try a fresh CDN edge
           const txt = await readResponseText(up, { maxBytes: 1024 * 1024, deadline: fetched.deadline });
-          const rw = rewriteM3u8(txt, fetched.url, r.referer, origin);
+          let rw;
+          try { rw = await rewriteM3u8Scoped(txt, fetched.url, r.referer, origin, env && env.STARDIMA_PROXY_SECRET); }
+          catch (e) {
+            console.warn('[proxy/embed] rejected playlist media host', safeTargetHost(fetched.url));
+            return textResponse('dynamic media proxy signing is not configured', 503);
+          }
           return playlistResponse(url.searchParams.get('q') === 'best' ? (forceBestVariant(rw) || rw) : rw);
         }
         if (r.type === 'mp4') {
-          // Redirect the player directly to /proxy so all subsequent seek and Range requests
-          // hit the resolved URL directly, eliminating re-resolutions and seeking stalls on TVs.
-          const targetLocation = proxiedRaw(origin, r.url, r.referer);
-          return new Response(null, {
-            status: 307,
-            headers: {
-              'Location': targetLocation,
-              'Access-Control-Allow-Origin': '*',
-              ...CORS_HEADERS,
-            },
-          });
+          // Range/seek requests use a signed, target-scoped proxy URL for dynamic CDN hosts.
+          let targetLocation;
+          try { targetLocation = await proxiedRawScoped(origin, r.url, r.referer, env && env.STARDIMA_PROXY_SECRET); }
+          catch (e) { return textResponse('dynamic media proxy signing is not configured', 503); }
+          return new Response(null, { status: 307, headers: {
+            Location: targetLocation, 'Cache-Control': 'no-store', ...CORS_HEADERS,
+          } });
         }
         const hdrs = mediaRequestHeaders(r.referer, { 'User-Agent': UA, Accept: '*/*' });
         const range = req.headers.get('range'); if (range) hdrs.Range = range;
-        const fetched = await fetchAllowed(r.url, { headers: hdrs }, 20000);
-        if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
+        const fetched = await fetchAllowed(r.url, { headers: hdrs }, 20000, fetch, [], [mediaHost], true);
+        if (fetched.forbidden) {
+          console.warn('[proxy/embed] rejected redirect host', safeTargetHost(fetched.url));
+          return textResponse('forbidden redirect destination', 403);
+        }
         if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
         const up = fetched.response;
         lastStatus = up.status;
@@ -2276,32 +2438,53 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
 
   // /proxy?u=<b64url>&r=<b64url>  (also accepts legacy /proxy/<encoded absolute url>)
   if (path === '/proxy' || path.startsWith('/proxy/')) {
-    let target = url.searchParams.get('u');
-    const refParam = url.searchParams.get('r');
-    target = target ? unb64url(target) : decodeURIComponent(path.slice(7));
-    const referer = refParam ? unb64url(refParam) : undefined;
-    if (!/^https?:\/\//i.test(target || '')) return textResponse('bad target', 400);
-
-    // Validate protocol, credentials, port, and host before contacting the upstream.
-    if (!isAllowedProxyUrl(target)) return textResponse('forbidden target domain', 403);
+    let target, referer, signedScope = false;
+    const signedToken = url.searchParams.get('s');
+    if (signedToken) {
+      const claims = await verifyRouteToken(signedToken, env && env.STARDIMA_PROXY_SECRET, 'proxy-media');
+      if (!claims || typeof claims.target !== 'string' || typeof claims.referer !== 'string') {
+        return textResponse('invalid media signature', 403);
+      }
+      target = claims.target;
+      referer = claims.referer || undefined;
+      signedScope = true;
+    } else {
+      const targetParam = url.searchParams.get('u');
+      const refParam = url.searchParams.get('r');
+      try {
+        target = targetParam ? unb64url(targetParam) : decodeURIComponent(path.slice(7));
+        referer = refParam ? unb64url(refParam) : undefined;
+      } catch (e) { return textResponse('bad target', 400); }
+    }
+    if (!/^https:\/\//i.test(target || '') || !isSafePublicHttpsUrl(target)) {
+      console.warn('[proxy] rejected media host', safeTargetHost(target));
+      return textResponse('forbidden media target', 403);
+    }
+    if (!signedScope && !isAllowedProxyUrl(target)) {
+      console.warn('[proxy] rejected media host', safeTargetHost(target));
+      return textResponse('forbidden target domain', 403);
+    }
     try {
       const hdrs = mediaRequestHeaders(referer, { 'User-Agent': UA, Accept: '*/*' });
       const range = req.headers.get('range'); if (range) hdrs.Range = range;
-      // Segments are fetched hundreds of times per episode and the video CDNs drop the
-      // odd request, which the player shows as a stall. Retry those, never a real 404.
+      const targetHost = safeTargetHost(target);
       let up = null, finalTarget = target, finalDeadline = null, lastErr = null;
       for (let i = 0; i < 3; i++) {
         if (i) await sleep(250 * i);
         try {
-          const fetched = await fetchAllowed(target, { headers: hdrs }, 15000);
-          if (fetched.forbidden) return textResponse('forbidden redirect destination', 403);
+          const fetched = await fetchAllowed(target, { headers: hdrs }, 15000, fetch,
+            [], signedScope ? [targetHost] : [], signedScope);
+          if (fetched.forbidden) {
+            console.warn('[proxy] rejected redirect host', safeTargetHost(fetched.url));
+            return textResponse('forbidden redirect destination', 403);
+          }
           if (fetched.tooManyRedirects) return textResponse('too many upstream redirects', 508);
           up = fetched.response;
           finalTarget = fetched.url;
           finalDeadline = fetched.deadline;
         } catch (e) {
           lastErr = e;
-          console.error('[proxy] upstream attempt failed', { host: safeTargetHost(target), error: safeErrorName(e) });
+          console.error('[proxy] upstream attempt failed', { host: targetHost, error: safeErrorName(e) });
           up = null;
           continue;
         }
@@ -2309,14 +2492,19 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         if (up.status < 500 && up.status !== 429) break;
       }
       if (!up) {
-        console.error('[proxy] all attempts failed', { host: safeTargetHost(target), error: safeErrorName(lastErr) });
+        console.error('[proxy] all attempts failed', { host: targetHost, error: safeErrorName(lastErr) });
         return textResponse('proxy error: upstream request failed', 502);
       }
       if (!up.ok) return textResponse('upstream ' + up.status, up.status);
       const ctype = up.headers.get('content-type') || '';
       if (/\.m3u8(\?|$)/i.test(finalTarget) || /mpegurl/i.test(ctype)) {
         const txt2 = await readResponseText(up, { maxBytes: 1024 * 1024, deadline: finalDeadline });
-        const rw2 = rewriteM3u8(txt2, finalTarget, referer, url.origin);
+        let rw2;
+        try { rw2 = await rewriteM3u8Scoped(txt2, finalTarget, referer, url.origin, env && env.STARDIMA_PROXY_SECRET); }
+        catch (e) {
+          console.warn('[proxy] rejected playlist media host', safeTargetHost(finalTarget));
+          return textResponse('dynamic media proxy signing is not configured', 503);
+        }
         return playlistResponse(url.searchParams.get('q') === 'best' ? (forceBestVariant(rw2) || rw2) : rw2);
       }
       return passthrough(up, req);
@@ -2331,8 +2519,13 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
       const target = decodeURIComponent(path.slice(9));
       if (!/^https?:\/\//.test(target)) return new Response('bad', { status: 400, headers: CORS_HEADERS });
       if (!isPermittedHost(target) || !isPermittedHost(unwrapEmbed(target))) return new Response('forbidden target domain', { status: 403, headers: CORS_HEADERS });
-      const out = await resolveHost(target);
-      return json({ url: target, ...out }, 200, 'no-store');
+      let out = isUqloadEmbedUrl(target) ? await resolveViaRelay(target, env) : null;
+      if (!out) out = await resolveHost(target);
+      if (!out || !isSafePublicHttpsUrl(out.url) || /\/taunt\/promo\//i.test(out.url)) {
+        if (out && out.url) console.warn('[resolve] rejected media host', safeTargetHost(out.url));
+        return json({ error: 'no playable media stream resolved' }, 404, 'no-store');
+      }
+      return json({ url: out.url, type: out.type, referer: out.referer }, 200, 'no-store');
     } catch (e) {
       console.error('[resolve] error', { error: safeErrorName(e) });
       return json({ error: 'upstream resolution failed' }, 500, 'no-store');
@@ -2353,7 +2546,7 @@ module.exports = {
   async fetch(req, env, ctx) {
     _env = env || _env;
     try {
-      return await handleRequest(new URL(req.url), req, ctx);
+      return await handleRequest(new URL(req.url), req, ctx, env);
     } catch (e) {
       console.error('[worker-fetch] uncaught exception', { route: safeRouteLabel(req.url), error: safeErrorName(e) });
       return json({ error: 'request failed' }, 500, 'no-store');
@@ -2834,7 +3027,7 @@ module.exports = { BASE, compactPoster, decodePoster, byTitleAr, arKey, normTitl
 const stardima = __req("lib/stardima.js");
 const { probeMedia } = __req("lib/media-probe.js");
 const { withTimeout, mapLimit } = __req("lib/async-tools.js");
-const { fetchAllowed, isAllowedProxyUrl, readResponseText, readResponseJson } = __req("lib/safe-fetch.js");
+const { fetchAllowed, isAllowedProxyUrl, isSafePublicHttpsUrl, readResponseText, readResponseJson } = __req("lib/safe-fetch.js");
 const { resolveHost, unwrapEmbed, UA, mediaRequestHeaders } = __req("lib/hosts.js");
 
 function decodeEntities(s) {
@@ -2944,18 +3137,14 @@ async function getMovieServers(slug) {
   return { blocked: false, servers, pending, watch_url: watchUrl };
 }
 
-// Host order, measured on Deno Deploy after the move off Cloudflare (2026-10-12).
-// Uqload is first: it answers 12/12 once the strema.top wrapper is unwrapped, and it
-// is the host our per-work quality figures were measured on, so the badge is honest.
-// Mixdrop is a close second (direct mp4). The rest have never answered for us.
-const HOST_PRIORITY = [
-  [/uqload|strema\.top/i, 0], [/mixdrop/i, 1], [/vidlo|videobin|vidbom|doodstream|streamsb|upstream/i, 2],
-  [/lulustream|luluvdo/i, 3], [/savefiles/i, 4], [/hgcloud|streamhg/i, 5], [/goodstream/i, 6],
-];
+// No provider gets a static win from the old October edge sample. Until the new
+// post-Relay live report is available, preserve Stardima's own source order; live
+// per-episode media verification below promotes hosts that actually return bytes.
+const HOST_PRIORITY = [];
 function hostRank(srv) {
   const s = (srv && ((srv.name || '') + ' ' + (srv.embedUrl || ''))) || '';
   for (const [re, r] of HOST_PRIORITY) if (re.test(s)) return r;
-  return 7;
+  return 0;
 }
 // Per-episode health memory. Static host priority is only an initial preference;
 // verification never leaks success or signed media URLs between episodes.
@@ -2989,7 +3178,7 @@ async function verifyServer(srv, ms = 9000) {
     if (attempt) await new Promise((r) => setTimeout(r, 600));
     let r = null;
     try { r = await resolveHost(srv.embedUrl); } catch (e) { r = null; }
-    if (!r || !r.url) continue;
+    if (!r || !r.url || !isSafePublicHttpsUrl(r.url)) continue;
     // Uqload can resolve to a short taunt/promo HLS asset rather than the upload.
     // Never treat that teaser as the requested episode.
     if (/uqload|strema\.top/i.test((srv.name || '') + ' ' + (srv.embedUrl || ''))
@@ -3066,7 +3255,7 @@ module.exports = { resolveEpisode, getServers, getMovieServers, orderServers, ho
 // search the unpacked + raw HTML for an HLS (.m3u8) or progressive (.mp4) URL.
 
 const { unpackAll } = __req("lib/unpacker.js");
-const { fetchAllowed, readResponseText } = __req("lib/safe-fetch.js");
+const { fetchAllowed, isSafePublicHttpsUrl, readResponseText } = __req("lib/safe-fetch.js");
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
@@ -3197,9 +3386,9 @@ function pick(cand, referer) {
   // Some Uqload pages expose the short promo playlist alongside the real source.
   // Prefer a non-promo candidate; if only the promo exists, report no stream rather
   // than letting callers mistake the ad for the episode.
-  const hls = cand.m3u8.find((url) => !isUqloadPromoUrl(url));
+  const hls = cand.m3u8.find((url) => isSafePublicHttpsUrl(url) && !isUqloadPromoUrl(url));
   if (hls) return { url: hls, type: 'hls', referer };
-  const mp4 = cand.mp4.find((url) => !isUqloadPromoUrl(url));
+  const mp4 = cand.mp4.find((url) => isSafePublicHttpsUrl(url) && !isUqloadPromoUrl(url));
   if (mp4) return { url: mp4, type: 'mp4', referer };
   return null;
 }
@@ -3399,15 +3588,18 @@ module.exports = { unpackOnce, unpackAll, findEvalBlock };
   "lib/media-probe.js": function (module, exports, __req) {
 // Bounded playback probe: read media bytes, not merely HTTP success headers.
 // HLS requires a real segment (and, for a master, a child playlist).
-const { fetchAllowed } = __req("lib/safe-fetch.js");
+const { fetchAllowed, isSafePublicHttpsUrl } = __req("lib/safe-fetch.js");
 const MAX_BYTES = 65536;
 async function probeMedia(url, { headers = {}, timeout = 6000, allowedHosts = [] } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   async function read(target) {
+    if (!isSafePublicHttpsUrl(target)) return null;
+    const hostname = new URL(target).hostname;
+    const scopedHosts = [...new Set([...(allowedHosts || []), hostname])];
     const fetched = await fetchAllowed(target, {
       headers: { ...headers, Range: 'bytes=0-65535' }, signal: controller.signal,
-    }, timeout, fetch, allowedHosts);
+    }, timeout, fetch, [], scopedHosts, true);
     if (fetched.forbidden || fetched.tooManyRedirects) return null;
     const response = fetched.response;
     if (!response.ok || !response.body) { await response.body?.cancel(); return null; }
@@ -3447,7 +3639,7 @@ async function probeMedia(url, { headers = {}, timeout = 6000, allowedHosts = []
       const next = text.split(/\r?\n/).map(x => x.trim()).find(x => x && !x.startsWith('#'));
       if (!next) return false;
       target = new URL(next, result.url).href;
-      if (!/^https?:\/\//i.test(target)) return false;
+      if (!isSafePublicHttpsUrl(target)) return false;
     }
     return false;
   } catch (e) { return false; }
@@ -3520,26 +3712,117 @@ const ALLOWED_TARGET_DOMAINS = [
   'vidmoly.to', 'vidmoly.me',
 ];
 
+function normalizeHostname(value) {
+  return String(value || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+}
 function isPermittedHost(targetUrlOrHostname, extraAllowedDomains = []) {
   if (!targetUrlOrHostname || typeof targetUrlOrHostname !== 'string') return false;
-  let hostname = targetUrlOrHostname.toLowerCase().trim();
+  let hostname = targetUrlOrHostname.trim();
   try {
     if (hostname.includes('://')) {
       const parsed = new URL(hostname);
       if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.port) return false;
-      hostname = parsed.hostname.toLowerCase();
+      hostname = parsed.hostname;
     }
   } catch (e) { return false; }
-  const domains = ALLOWED_TARGET_DOMAINS.concat(extraAllowedDomains || []);
+  hostname = normalizeHostname(hostname);
+  const domains = ALLOWED_TARGET_DOMAINS.concat(extraAllowedDomains || [])
+    .map(normalizeHostname).filter(Boolean);
   return domains.some(apex => hostname === apex || hostname.endsWith('.' + apex));
 }
 
-function isAllowedProxyUrl(value, extraAllowedDomains = []) {
+function parseIpv4(hostname) {
+  const parts = String(hostname || '').split('.');
+  if (parts.length !== 4 || parts.some(part => !/^\d{1,3}$/.test(part))) return null;
+  const octets = parts.map(Number);
+  return octets.every(n => n >= 0 && n <= 255) ? octets : null;
+}
+
+function isUnsafeIpv4(octets) {
+  if (!octets) return false;
+  const [a, b, c, d] = octets;
+  return a === 0 || a === 10 || a === 127 || a >= 224
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && (b === 168 || (b === 0 && c <= 2) || (b === 88 && c === 99)))
+    || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
+    || (a === 203 && b === 0 && c === 113)
+    || (a === 255 && b === 255 && c === 255 && d === 255);
+}
+
+function parseIpv6(hostname) {
+  let value = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!value.includes(':') || value.includes('%')) return null;
+  const halves = value.split('::');
+  if (halves.length > 2) return null;
+  const parseHalf = half => half ? half.split(':') : [];
+  let left = parseHalf(halves[0]);
+  let right = parseHalf(halves[1] || '');
+  const convertV4 = groups => {
+    const last = groups[groups.length - 1];
+    if (!last || !last.includes('.')) return groups;
+    const octets = parseIpv4(last);
+    if (!octets) return null;
+    groups.splice(groups.length - 1, 1,
+      ((octets[0] << 8) | octets[1]).toString(16),
+      ((octets[2] << 8) | octets[3]).toString(16));
+    return groups;
+  };
+  left = convertV4(left); right = convertV4(right);
+  if (!left || !right) return null;
+  if (halves.length === 1) {
+    if (left.length !== 8) return null;
+  } else {
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    left = [...left, ...Array(missing).fill('0'), ...right];
+  }
+  if (left.length !== 8 || left.some(part => !/^[0-9a-f]{1,4}$/.test(part))) return null;
+  return left.map(part => parseInt(part, 16));
+}
+
+function isUnsafeIpv6(groups) {
+  if (!groups) return true;
+  // Only global-unicast 2000::/3 is considered, with special-purpose, transition,
+  // benchmark and documentation ranges excluded as well.
+  return (groups[0] & 0xe000) !== 0x2000
+    || (groups[0] === 0x2001 && groups[1] <= 0x01ff) // IETF special-purpose / Teredo / ORCHID
+    || (groups[0] === 0x2001 && groups[1] === 0x0db8) // documentation
+    || groups[0] === 0x2002 // 6to4 can encode private IPv4 destinations
+    || (groups[0] === 0x3fff && (groups[1] & 0xf000) === 0); // documentation 3fff::/20
+}
+
+function isUnsafePublicHostname(hostname) {
+  const host = normalizeHostname(hostname);
+  if (!host || host.includes('%')) return true;
+  const localSuffixes = ['localhost', 'local', 'localdomain', 'internal', 'home', 'lan', 'test', 'invalid', 'example', 'onion'];
+  if (localSuffixes.some(suffix => host === suffix || host.endsWith('.' + suffix))) return true;
+  if (!host.includes('.')) return true;
+  const ipv4 = parseIpv4(host);
+  if (ipv4) return isUnsafeIpv4(ipv4);
+  if (/^[0-9.]+$/.test(host)) return true; // malformed/legacy numeric IPv4 forms
+  if (host.includes(':')) return isUnsafeIpv6(parseIpv6(host));
+  return false;
+}
+
+function isSafePublicHttpsUrl(value) {
   try {
     const parsed = new URL(String(value || ''));
-    return ['http:', 'https:'].includes(parsed.protocol)
-      && !parsed.username && !parsed.password && !parsed.port
-      && isPermittedHost(parsed.hostname, extraAllowedDomains);
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port
+      && !isUnsafePublicHostname(parsed.hostname);
+  } catch (e) { return false; }
+}
+
+function isAllowedProxyUrl(value, extraAllowedDomains = [], extraAllowedHosts = []) {
+  try {
+    const parsed = new URL(String(value || ''));
+    if (!['http:', 'https:'].includes(parsed.protocol)
+        || parsed.username || parsed.password || parsed.port) return false;
+    if (isPermittedHost(parsed.hostname, extraAllowedDomains)) return true;
+    const hostname = normalizeHostname(parsed.hostname);
+    return parsed.protocol === 'https:' && !isUnsafePublicHostname(hostname)
+      && (extraAllowedHosts || []).some(host => normalizeHostname(host) === hostname);
   } catch (e) { return false; }
 }
 
@@ -3621,15 +3904,18 @@ async function readResponseJson(response, options = {}) {
   catch (e) { throw new Error('invalid upstream JSON'); }
 }
 
-async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, extraAllowedDomains = []) {
+async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, extraAllowedDomains = [], extraAllowedHosts = [], allowSafePublicHttpsRedirects = false) {
   let current;
   try {
     const parsed = new URL(String(target || ''));
     parsed.hash = '';
     current = parsed.href;
   } catch (e) { return { forbidden: true, url: String(target || '') }; }
-  if (!isAllowedProxyUrl(current, extraAllowedDomains)) return { forbidden: true, url: current };
+  if (!isAllowedProxyUrl(current, extraAllowedDomains, extraAllowedHosts)) return { forbidden: true, url: current };
 
+  const permittedHop = (value, hop) => hop > 0 && allowSafePublicHttpsRedirects
+    ? isSafePublicHttpsUrl(value)
+    : isAllowedProxyUrl(value, extraAllowedDomains, extraAllowedHosts);
   const seen = new Set();
   const deadline = Date.now() + Math.max(1, Number(ms) || 15000);
   const { method: requestedMethod, body: initialBody, headers: requestHeaders, ...requestOptions } = opts;
@@ -3647,7 +3933,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
 
   try {
     for (let hop = 0; hop <= 5; hop++) {
-      if (!isAllowedProxyUrl(current, extraAllowedDomains)) return { forbidden: true, url: current };
+      if (!permittedHop(current, hop)) return { forbidden: true, url: current };
       if (seen.has(current)) return { tooManyRedirects: true, url: current };
       seen.add(current);
       const remaining = deadline - Date.now();
@@ -3662,7 +3948,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
         signal: controller.signal,
       });
       const finalUrl = response.url || current;
-      if (!isAllowedProxyUrl(finalUrl, extraAllowedDomains)) {
+      if (!permittedHop(finalUrl, hop)) {
         await response.body?.cancel().catch(() => {});
         return { forbidden: true, url: finalUrl };
       }
@@ -3679,7 +3965,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
           return { forbidden: true, url: location };
         }
         await response.body?.cancel().catch(() => {});
-        if (!isAllowedProxyUrl(next, extraAllowedDomains)) return { forbidden: true, url: next };
+        if (!permittedHop(next, hop + 1)) return { forbidden: true, url: next };
         if (hop === 5) return { tooManyRedirects: true, url: next };
 
         const previousOrigin = new URL(current).origin;
@@ -3708,7 +3994,7 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
 }
 
 module.exports = {
-  ALLOWED_TARGET_DOMAINS, isPermittedHost, isAllowedProxyUrl, fetchAllowed,
+  ALLOWED_TARGET_DOMAINS, isPermittedHost, isAllowedProxyUrl, isSafePublicHttpsUrl, fetchAllowed,
   readResponseText, readResponseJson, DEFAULT_BODY_MAX_BYTES,
 };
 

@@ -14,6 +14,7 @@
     "refresh:catalogs": "node src/build-index.js && node tools/census-dima.js",
     "audit:dima": "node tools/audit-dima.js",
     "smoke:playback": "node tools/playback-smoke.js",
+    "measure:hosts": "node tools/measure-hosts.js",
     "smoke": "node tools/container-smoke.js"
   },
   "engines": {

@@ -13,6 +13,7 @@ node src/build-worker.js
 rm -rf deno-upload
 mkdir -p deno-upload
 cp worker-addon.js deno-upload/
+node src/build-relay.js deno-upload/relay-addon.js
 sed "s#'../worker-addon.js'#'./worker-addon.js'#" deploy/deno/main.js > deno-upload/main.js
 cd deno-upload
 exec deno deploy --org albrall --app krtoon-zaman --prod --token "$DENO_DEPLOY_TOKEN" -y

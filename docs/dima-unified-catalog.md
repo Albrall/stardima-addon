@@ -1,4 +1,4 @@
-# Dima source census and temporary catalog/playback priority
+# Dima source census and supplemental catalog/playback backup
 
 ## Scope and counts
 
@@ -33,20 +33,19 @@ It found zero public movie posts; that is not proof there are no films elsewhere
 
 ## Catalog and identity rules
 
-- The dedicated Dima series catalog is first in both ordinary and chunked
-  manifests and is the temporary default; Stardima catalogs remain available
-  afterward as optional choices. The current Dima census has no public movie
-  posts, so Stardima movie catalogs remain available.
+- The dedicated Dima series catalog is last in both ordinary and chunked
+  manifests as an extra shelf; Stardima catalogs remain the default. The current
+  Dima census has no public movie posts, so Stardima movie catalogs remain available.
 - General series search and the unified Stardima catalog still include Dima
   works without creating duplicate cards for exact-coverage legacy mappings.
-- For an existing audit-eligible exact-title mapping, the stream list places
-  Dima first only when Stardima metadata explicitly supplies positive integer
-  part/season and episode numbers and that exact coordinate exists in Dima.
-  Missing season metadata is not assumed to mean part 1. Stardima playback
-  options remain after Dima; excluded mappings and missing coordinates never
-  get promoted, and there is no fallback to another episode. No new
-  title/edition mappings were approved. Exact titles and matching numbers do
-  not certify an identical dub, edit, or episode content.
+- For an existing audit-eligible exact-title mapping, the stream list appends
+  Dima as a backup only when Stardima metadata explicitly supplies positive
+  integer part/season and episode numbers and that exact coordinate exists in
+  Dima. Missing season metadata is not assumed to mean part 1. Stardima direct
+  and cloud options remain ahead of Dima; excluded mappings and missing
+  coordinates never get promoted, and there is no fallback to another episode.
+  No new title/edition mappings were approved. Exact titles and matching
+  numbers do not certify an identical dub, edit, or episode content.
 - 168 native groups have every episode URL **and number** covered by one legacy
   work. These use that existing card instead of duplicating it.
 - 20 other native groups with usable episodes get source-native `dimanative-ID`
@@ -101,9 +100,10 @@ passed. The isolated Worker's `/health` returned `ok: true`, version `3.12.0`.
 | Dima Ninja Turtles part 2 (`dimanative-196`) | 26 | 26 / 48 | pass |
 | Stardima Football (`video-98`) | 225 | 1614 / 14 | pass |
 
-This table records a historical run before the Dima-first stream ordering. It
-shows sampled media/Range behavior at that commit; it does not verify the new
-source order, a matching dub, or current availability.
+This table records a historical run at commit `555138c`, before the current
+Stardima-direct-first/Dima-backup ordering. It shows sampled media/Range behavior
+at that commit; it does not verify the current source order, a matching dub, or
+current availability.
 
 A direct request to the deployed **general catalog search**, not the Dima shelf,
 for كابتن تسوباسا returned both `tt7784442` (Stardima's 2018 entry) and

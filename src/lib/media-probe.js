@@ -1,14 +1,17 @@
 // Bounded playback probe: read media bytes, not merely HTTP success headers.
 // HLS requires a real segment (and, for a master, a child playlist).
-const { fetchAllowed } = require('./safe-fetch');
+const { fetchAllowed, isSafePublicHttpsUrl } = require('./safe-fetch');
 const MAX_BYTES = 65536;
 async function probeMedia(url, { headers = {}, timeout = 6000, allowedHosts = [] } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   async function read(target) {
+    if (!isSafePublicHttpsUrl(target)) return null;
+    const hostname = new URL(target).hostname;
+    const scopedHosts = [...new Set([...(allowedHosts || []), hostname])];
     const fetched = await fetchAllowed(target, {
       headers: { ...headers, Range: 'bytes=0-65535' }, signal: controller.signal,
-    }, timeout, fetch, allowedHosts);
+    }, timeout, fetch, [], scopedHosts, true);
     if (fetched.forbidden || fetched.tooManyRedirects) return null;
     const response = fetched.response;
     if (!response.ok || !response.body) { await response.body?.cancel(); return null; }
@@ -48,7 +51,7 @@ async function probeMedia(url, { headers = {}, timeout = 6000, allowedHosts = []
       const next = text.split(/\r?\n/).map(x => x.trim()).find(x => x && !x.startsWith('#'));
       if (!next) return false;
       target = new URL(next, result.url).href;
-      if (!/^https?:\/\//i.test(target)) return false;
+      if (!isSafePublicHttpsUrl(target)) return false;
     }
     return false;
   } catch (e) { return false; }

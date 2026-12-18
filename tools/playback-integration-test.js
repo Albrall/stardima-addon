@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const asyncTools = require('../src/lib/async-tools.js');
 const safeFetch = require('../src/lib/safe-fetch.js');
+const relayHandler = require('../src/lib/relay-handler.js');
 const hosts = require('../src/lib/hosts.js');
 const stardima = require('../src/lib/stardima.js');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -42,7 +43,7 @@ test('Probe budget returns a fast verified host while slow work continues exactl
     return { url: url + '/video.mp4' };
   } });
   const jobs = [];
-  const list = [{ name: 'slow', embedUrl: 'https://host.example/slow' }, { name: 'fast', embedUrl: 'https://host.example/fast' }];
+  const list = [{ name: 'slow', embedUrl: 'https://host.example.net/slow' }, { name: 'fast', embedUrl: 'https://host.example.net/fast' }];
   const run = () => resolver.orderServers(list, { verifyBudget: 1000, waitUntil: p => jobs.push(p) });
   try {
     const result = await asyncTools.withTimeout(Promise.all([run(), run()]), 300, null);
@@ -58,7 +59,7 @@ test('Probe budget returns a fast verified host while slow work continues exactl
 test('All-slow hosts return at the configured budget, without claiming success', async () => {
   const gate = deferred(); const jobs = [];
   const resolver = resolverFixture({ resolve: async url => { await gate.promise; return { url }; } });
-  const list = [{ name: 'slow', embedUrl: 'https://host.example/budget' }];
+  const list = [{ name: 'slow', embedUrl: 'https://host.example.net/budget' }];
   try {
     const result = await asyncTools.withTimeout(resolver.orderServers(list, {
       verifyBudget: 20, waitUntil: p => jobs.push(p),
@@ -66,6 +67,32 @@ test('All-slow hosts return at the configured budget, without claiming success',
     assert.ok(result);
     assert.equal(resolver.serverHealth(result[0]), 'unknown');
   } finally { gate.resolve(); await Promise.all(jobs); }
+});
+
+test('Unmeasured post-Relay hosts have no stale static ranking; current episode probes move verified sources up', async () => {
+  const resolver = resolverFixture({
+    resolve: async url => ({ url: url.includes('working') ? 'https://cdn.example.net/working.mp4' : 'https://cdn.example.net/down.mp4', type: 'mp4' }),
+    probe: async url => String(url).includes('/working.mp4'),
+  });
+  const servers = [
+    { name: 'Streamhg', embedUrl: 'https://streamhg.com/e/1' },
+    { name: 'Uqload', embedUrl: 'https://uqload.vc/embed-1.html' },
+    { name: 'Lulustream', embedUrl: 'https://lulustream.com/e/1' },
+    { name: 'Mixdrop', embedUrl: 'https://mixdrop.co/e/1' },
+  ];
+  assert.deepEqual(servers.map(server => resolver.hostRank(server)), [0, 0, 0, 0]);
+  assert.deepEqual((await resolver.orderServers(servers, { probe: false })).map(server => server.name),
+    ['Streamhg', 'Uqload', 'Lulustream', 'Mixdrop'], 'Unknown providers preserve source order until measured');
+  const samples = [
+    { name: 'Streamhg', embedUrl: 'https://streamhg.com/e/down' },
+    { name: 'Mixdrop', embedUrl: 'https://mixdrop.co/e/working' },
+  ];
+  const jobs = [];
+  const measured = await resolver.orderServers(samples, {
+    maxProbe: 2, verifyBudget: 500, waitUntil: promise => jobs.push(promise),
+  });
+  await Promise.all(jobs);
+  assert.equal(measured[0].name, 'Mixdrop', 'The current episode-level byte probe outranks the unverified source');
 });
 
 test('Uqload promo HLS is rejected even when its bytes are technically valid', async () => {
@@ -163,7 +190,7 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
           if (status === 'pending') return { servers: [], pending: 1 };
           const embedUrl = /uqload/i.test(serverName)
             ? 'https://uqload.vc/embed-' + ep + '.html'
-            : 'https://host.example/' + ep;
+            : 'https://host.example.net/' + ep;
           return { servers: [{ name: serverName, embedUrl }] };
         },
         orderServers: async list => list, serverHealth: () => serverHealthValue,
@@ -195,7 +222,7 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
   return { request, stats: () => ({ metaCalls, serverCalls, peak }) };
 }
 
-test('Full stream route prefers eligible Dima then preserves Stardima alternatives and next-episode hints', async () => {
+test('Full stream route puts direct Stardima links first, keeps cloud fallbacks, and appends eligible Dima backup', async () => {
   const { request, stats } = routerFixture();
   // A /meta visit populates raw metadata without letting its rewritten public IDs corrupt playback.
   const detail = await request('/meta/series/stardima:show.json');
@@ -204,10 +231,13 @@ test('Full stream route prefers eligible Dima then preserves Stardima alternativ
   const two = await request('/stream/series/stardima:show:102.json');
   assert.equal(stats().metaCalls, 1, 'Reuse raw metadata from the detail screen and next episode');
   assert.equal(stats().peak, 2, 'Both editions should fetch concurrently');
-  assert.equal(one.streams.length, 5, 'Two Stardima direct/proxy pairs and one eligible Dima stream');
-  assert.equal(one.streams[0].name, 'ديما تون · مباشر — أساسي مؤقتًا');
-  assert.equal(one.streams[0].url, 'https://media.example/test-1.mp4');
-  assert.ok(one.streams[1].url.startsWith('https://host.example/101'), 'Stardima remains as the next playable alternative');
+  assert.equal(one.streams.length, 5, 'Two Stardima direct/proxy pairs and one eligible Dima backup');
+  assert.equal(one.streams[0].url, 'https://host.example.net/101.mp4');
+  assert.ok(one.streams[0].name.includes('مباشر'));
+  assert.ok(one.streams[1].url.startsWith('https://host.example.net/201'), 'Second Stardima direct stream follows before either cloud fallback');
+  assert.ok(one.streams[2].url.startsWith('https://addon.example/proxy/embed?'), 'Cloud fallback follows the successful direct links');
+  assert.equal(one.streams[4].name, 'ديما تون · مباشر — خيار احتياطي');
+  assert.equal(one.streams[4].url, 'https://media.example/test-1.mp4');
   for (let i = 0; i < one.streams.length; i++) {
     assert.equal(one.streams[i].behaviorHints.bingeGroup, two.streams[i].behaviorHints.bingeGroup);
     assert.ok(one.streams[i].behaviorHints.filename.endsWith('S01E01.mp4'));
@@ -229,18 +259,18 @@ test('Dima is not promoted for excluded mappings or missing/mismatched exact par
     const { request } = routerFixture(options);
     const result = await request('/stream/series/stardima:show:101.json');
     assert.equal(result.streams.length, 4, JSON.stringify(options));
-    assert.ok(result.streams[0].url.startsWith('https://host.example/101'),
+    assert.ok(result.streams[0].url.startsWith('https://host.example.net/101'),
       'Without an eligible mapping and both exact coordinates, the usual Stardima source stays first');
-    assert.ok(!result.streams.some(stream => stream.name === 'ديما تون · مباشر — أساسي مؤقتًا'), JSON.stringify(options));
+    assert.ok(!result.streams.some(stream => stream.name === 'ديما تون · مباشر — خيار احتياطي'), JSON.stringify(options));
   }
 });
 
-test('Source outage/empty responses keep a valid Dima-first stream; login/pending notices remain honest', async () => {
+test('Stardima outages retain an eligible Dima backup; login/pending notices remain honest', async () => {
   for (const status of ['offline', 'empty', 'blocked', 'pending']) {
     const { request } = routerFixture({ status });
     const result = await request('/stream/series/stardima:show:101.json');
-    assert.ok(result.streams.some(s => s.name === 'ديما تون · مباشر — أساسي مؤقتًا'), status);
-    assert.equal(result.streams[0].name, 'ديما تون · مباشر — أساسي مؤقتًا', 'Eligible Dima stays first during Stardima outages');
+    assert.ok(result.streams.some(s => s.name === 'ديما تون · مباشر — خيار احتياطي'), status);
+    assert.equal(result.streams[0].name, 'ديما تون · مباشر — خيار احتياطي', 'If Stardima offers nothing playable, Dima is the remaining backup');
     if (status === 'blocked' || status === 'pending') {
       const info = result.streams.find(s => s.externalUrl);
       assert.ok(info);
@@ -259,12 +289,15 @@ test('Verified Lulustream media is emitted as an in-app URL, not flagged as dead
     assert.equal(stream.externalUrl, undefined);
     assert.ok(!stream.title.includes('قد لا يعمل'));
   }
-  assert.ok(lulu[0].name.includes('سحابي'), 'IP-bound HLS should default to the in-app proxy URL');
-  assert.match(lulu[0].url, /^https:\/\/addon\.example\/proxy\/embed\.m3u8\?/);
+  assert.ok(lulu[0].name.includes('مباشر'), 'A successfully resolved direct HLS URL precedes the cloud fallback');
   const direct = lulu.find(stream => stream.name.includes('مباشر'));
   assert.equal(direct.url, 'https://ab12.tnmr.org/hls/master.m3u8');
   assert.equal(direct.behaviorHints.proxyHeaders.request.Referer, 'https://lulustream.com/');
   assert.equal(direct.behaviorHints.proxyHeaders.request.Origin, 'https://lulustream.com');
+  const cloud = lulu.find(stream => stream.name.includes('سحابي'));
+  assert.ok(cloud, 'An in-app cloud fallback remains available after the direct option');
+  assert.match(cloud.url, /^https:\/\/addon\.example\/proxy\/embed\.m3u8\?/);
+  assert.ok(lulu.indexOf(direct) < lulu.indexOf(cloud));
 });
 
 test('Lulustream stays an in-app HLS URL when probing cannot verify encrypted media bytes', async () => {
@@ -278,18 +311,20 @@ test('Lulustream stays an in-app HLS URL when probing cannot verify encrypted me
   assert.ok(!lulu[0].title.includes('dead') && !lulu[0].title.includes('قد لا يعمل'));
 });
 
-test('Unverified Uqload offers a no-proxy direct test with provider headers plus its embed fallback', async () => {
+test('Unverified Uqload offers a header-bearing direct URL before its external fallback when resolution succeeds', async () => {
   for (const serverHealthValue of ['bad', 'unknown']) {
     const { request } = routerFixture({ serverName: 'Uqload', serverHealthValue });
     const result = await request('/stream/series/stardima:show:101.json');
     const uqload = result.streams.filter(s => /uqload/i.test(s.name || ''));
-    const direct = uqload.filter(s => s.url);
+    const direct = uqload.filter(s => s.url && /مباشر/.test(s.name || ''));
+    const cloud = uqload.filter(s => s.url && /سحابي/.test(s.name || ''));
     const external = uqload.filter(s => s.externalUrl);
     assert.equal(direct.length, 2, 'Try a fresh direct Uqload URL for both editions, even if the Worker probe is inconclusive');
-    assert.equal(external.length, 2, 'Keep the official Uqload player as a fallback');
+    assert.equal(cloud.length, 2, 'Keep the scoped Worker proxy route as the next fallback');
+    assert.equal(external.length, 2, 'Keep the official Uqload player as a final external fallback');
     for (const stream of direct) {
       assert.equal(stream.url, 'https://strm2.uqload.vc/hls2/episode/master.m3u8?token=fixture');
-      assert.match(stream.name, /مباشر تجريبي/);
+      assert.match(stream.name, /مباشر مع الترويسات/);
       assert.equal(stream.behaviorHints.proxyHeaders.request.Referer, 'https://uqload.vc/');
       assert.equal(stream.behaviorHints.proxyHeaders.request.Origin, 'https://uqload.vc');
       assert.ok(!stream.url.includes('/taunt/promo/'));
@@ -298,9 +333,11 @@ test('Unverified Uqload offers a no-proxy direct test with provider headers plus
       assert.equal(stream.url, undefined);
       assert.match(stream.externalUrl, /^https:\/\/uqload\.vc\/embed-(101|201)\.html$/);
     }
-    const dima = result.streams.findIndex(s => s.name === 'ديما تون · مباشر — أساسي مؤقتًا');
-    assert.equal(dima, 0, 'Eligible Dima is listed first');
-    assert.ok(dima < result.streams.indexOf(direct[0]), 'Existing playable alternatives stay ahead of the Uqload test row');
+    const dima = result.streams.findIndex(s => s.name === 'ديما تون · مباشر — خيار احتياطي');
+    assert.ok(dima > result.streams.indexOf(direct[0]), 'Dima is a backup after successful Stardima direct links');
+    assert.ok(direct.every(stream => result.streams.indexOf(stream) < dima));
+    assert.ok(cloud.every(stream => /^https:\/\/addon\.example\/proxy\/embed\?/.test(stream.url)));
+    assert.ok(cloud.every(stream => result.streams.indexOf(stream) < dima), 'Dima follows Stardima cloud fallbacks too');
   }
 });
 
@@ -311,7 +348,8 @@ test('Uqload promo paths are never offered as direct streams', async () => {
   });
   const result = await request('/stream/series/stardima:show:101.json');
   const uqload = result.streams.filter(s => /uqload/i.test(s.name || ''));
-  assert.equal(uqload.filter(s => s.url).length, 0, 'Reject the promotional HLS source');
+  assert.equal(uqload.filter(s => s.url && /مباشر/.test(s.name || '')).length, 0, 'Reject the promotional HLS source');
+  assert.equal(uqload.filter(s => s.url && /سحابي/.test(s.name || '')).length, 2, 'Retain the scoped Worker proxy fallback');
   assert.equal(uqload.filter(s => s.externalUrl).length, 2, 'Retain the official embed fallback');
 });
 test('Range proxy forwards seeking headers and preserves partial-content response', async () => {
@@ -417,6 +455,126 @@ test('Proxy manually follows allowed redirects and blocks off-allowlist redirect
     assert.equal(blocked.status, 403);
     assert.equal(calls.length, 1, 'An off-allowlist redirect destination must never be fetched');
     assert.equal(calls[0].redirect, 'manual');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Dynamic CDN URLs extracted from an allowed embed are signed, scope-limited, and never an open proxy', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const originalFetch = globalThis.fetch;
+  const secret = 'worker-relay-test-shared-secret-longer-than-32-bytes';
+  const embed = 'https://mixdrop.co/e/dynamic-cdn';
+  const privateEmbed = 'https://mixdrop.co/e/private-segment';
+  const master = 'https://media-edge.dynamic-cdn.example.net/hls/master.m3u8?sig=playlist';
+  const segment = 'https://chunk-77.segment-cdn.example.org/hls/chunk.ts?sig=segment';
+  const requests = [];
+  let privateManifest = false;
+  globalThis.fetch = async (input, options = {}) => {
+    const url = String(input);
+    requests.push({ url, headers: options.headers, redirect: options.redirect });
+    if (url === embed || url === privateEmbed) return new Response(`<script>file="${master}"</script>`);
+    if (url === master) return new Response(privateManifest
+      ? '#EXTM3U\n#EXTINF:6,\nhttps://127.0.0.1/private.ts\n'
+      : `#EXTM3U\n#EXTINF:6,\n${segment}\n#EXT-X-ENDLIST\n`, {
+        headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+      });
+    if (url === segment) return new Response(new Uint8Array([0x47, 1, 2, 3]), { headers: { 'content-type': 'video/mp2t' } });
+    throw new Error('Unexpected CDN request to ' + new URL(url).hostname);
+  };
+  const env = { STARDIMA_PROXY_SECRET: secret };
+  try {
+    const embed64 = Buffer.from(embed).toString('base64url');
+    const playlistResponse = await worker.fetch(new Request(
+      `https://addon.example/proxy/embed.m3u8?u=${embed64}`,
+    ), env, {});
+    assert.equal(playlistResponse.status, 200);
+    const playlist = await playlistResponse.text();
+    const scopedUrl = playlist.split(/\r?\n/).find(line => line.startsWith('https://addon.example/proxy?'));
+    assert.ok(scopedUrl, 'The extracted CDN segment is rewritten to the add-on proxy');
+    const scoped = new URL(scopedUrl);
+    assert.ok(scoped.searchParams.get('s'), 'The dynamic target has a short-lived HMAC ticket');
+    assert.ok(!scopedUrl.includes(secret), 'Shared secret is never included in the media URL');
+
+    const mediaResponse = await worker.fetch(new Request(scopedUrl), env, {});
+    assert.equal(mediaResponse.status, 200);
+    assert.equal(mediaResponse.headers.get('content-type'), 'video/mp2t');
+    assert.deepEqual(Array.from(new Uint8Array(await mediaResponse.arrayBuffer())), [0x47, 1, 2, 3]);
+    const mediaRequest = requests.find(call => call.url === segment);
+    assert.ok(mediaRequest);
+    assert.equal(mediaRequest.redirect, 'manual');
+
+    const beforeForgery = requests.length;
+    const forged = new URL(scopedUrl);
+    forged.searchParams.set('s', scoped.searchParams.get('s') + 'forged');
+    const forgedResponse = await worker.fetch(new Request(forged), env, {});
+    assert.equal(forgedResponse.status, 403);
+    assert.equal(requests.length, beforeForgery, 'An invalid ticket never reaches an upstream host');
+
+    const openTarget = Buffer.from(segment).toString('base64url');
+    const openResponse = await worker.fetch(new Request(`https://addon.example/proxy?u=${openTarget}`), env, {});
+    assert.equal(openResponse.status, 403, 'Dynamic CDN hosts require a signed target ticket');
+    assert.equal(requests.length, beforeForgery);
+
+    privateManifest = true;
+    const private64 = Buffer.from(privateEmbed).toString('base64url');
+    const privateResponse = await worker.fetch(new Request(
+      `https://addon.example/proxy/embed.m3u8?u=${private64}`,
+    ), env, {});
+    assert.equal(privateResponse.status, 503, 'Private IP media URIs are rejected from HLS playlists');
+    assert.ok(!requests.some(call => call.url.startsWith('https://127.0.0.1/')));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Cloudflare Worker and Deno Relay share tickets; Uqload resolve returns real HLS and media stays on Relay', async () => {
+  const { default: worker } = await import('../worker-addon.js');
+  const originalFetch = globalThis.fetch;
+  const secret = 'cross-service-hmac-shared-secret-longer-than-32-bytes';
+  const relayOrigin = 'https://relay.example.net';
+  const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';
+  const master = 'https://uqload-cdn.asset-example.net/hls/master.m3u8?signature=real';
+  const segment = 'https://uqload-segments.asset-example.org/hls/chunk-0001.ts?signature=segment';
+  const upstream = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = String(input);
+    if (url.startsWith(relayOrigin + '/relay/v1/')) {
+      return relayHandler.handleRelayRequest(new Request(url, options), secret);
+    }
+    upstream.push({ url, headers: options.headers, redirect: options.redirect });
+    if (url === embed) return new Response(`<script>file="${master}"</script>`);
+    if (url === master) return new Response(`#EXTM3U\n#EXTINF:6,\n${segment}\n#EXT-X-ENDLIST\n`, {
+      headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+    });
+    if (url === segment) return new Response(new Uint8Array([0x47, 8, 9]), { headers: { 'content-type': 'video/mp2t' } });
+    throw new Error('Unexpected Uqload upstream ' + new URL(url).hostname);
+  };
+  const env = { STARDIMA_PROXY_SECRET: secret, STARDIMA_RELAY_URL: relayOrigin };
+  try {
+    const resolvePath = `/resolve/${encodeURIComponent(embed)}`;
+    const resolvedResponse = await worker.fetch(new Request('https://addon.example' + resolvePath), env, {});
+    assert.equal(resolvedResponse.status, 200);
+    const resolved = await resolvedResponse.json();
+    assert.equal(resolved.type, 'hls');
+    assert.equal(resolved.url, master);
+    assert.ok(!resolved.url.includes('/taunt/promo/'));
+
+    const embed64 = Buffer.from(embed).toString('base64url');
+    const redirect = await worker.fetch(new Request(
+      `https://addon.example/proxy/embed.m3u8?u=${embed64}`,
+    ), env, {});
+    assert.equal(redirect.status, 307);
+    const location = redirect.headers.get('location');
+    assert.ok(location && location.startsWith(relayOrigin + '/relay/v1/embed?t='));
+    assert.ok(!location.includes(secret));
+
+    const playlistResponse = await relayHandler.handleRelayRequest(new Request(location), secret);
+    assert.equal(playlistResponse.status, 200);
+    const playlist = await playlistResponse.text();
+    const relaySegmentUrl = playlist.split(/\r?\n/).find(line => line.startsWith(relayOrigin + '/relay/v1/media?t='));
+    assert.ok(relaySegmentUrl, 'Relay rewrites HLS segment links to its own signed media endpoint');
+    const mediaResponse = await relayHandler.handleRelayRequest(new Request(relaySegmentUrl), secret);
+    assert.equal(mediaResponse.status, 200);
+    assert.equal((await mediaResponse.arrayBuffer()).byteLength, 3);
+    assert.ok(upstream.every(call => call.redirect === 'manual'));
+    assert.equal(upstream.find(call => call.url === segment).headers.get('referer'), 'https://uqload.vc/');
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -553,7 +711,7 @@ test('Simultaneous stream requests share metadata and server discovery', async (
 test('Direct and cloud transport retain the same source group for cold next episodes', async () => {
   const { request } = routerFixture();
   const result = await request('/stream/series/stardima:show:101.json');
-  const direct = result.streams.find(s => s.url?.startsWith('https://host.example/101'));
+  const direct = result.streams.find(s => s.url?.startsWith('https://host.example.net/101'));
   const cloud = result.streams.find(s => s.url?.includes('/proxy/embed?'));
   assert.equal(direct.behaviorHints.bingeGroup, cloud.behaviorHints.bingeGroup);
 });
