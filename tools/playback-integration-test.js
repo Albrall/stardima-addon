@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import { Writable } from 'node:stream';
+import { handleVercelRelay } from '../deploy/vercel/relay-adapter.js';
 const require = createRequire(import.meta.url);
 const asyncTools = require('../src/lib/async-tools.js');
 const safeFetch = require('../src/lib/safe-fetch.js');
@@ -12,6 +14,35 @@ const stardima = require('../src/lib/stardima.js');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const headerValue = (headers, name) => headers?.get?.(name) ?? headers?.[name] ?? headers?.[name.toLowerCase()];
+
+class VercelResponseFixture extends Writable {
+  constructor() {
+    super();
+    this.statusCode = 200;
+    this.headers = new Headers();
+    this.chunks = [];
+    this.headersSent = false;
+  }
+  setHeader(name, value) { this.headers.set(name, value); }
+  _write(chunk, encoding, callback) {
+    this.headersSent = true;
+    this.chunks.push(Buffer.from(chunk));
+    callback();
+  }
+  get bytes() { return Buffer.concat(this.chunks); }
+}
+
+async function dispatchVercelRelay(url, options, env) {
+  const parsed = new URL(String(url));
+  const response = new VercelResponseFixture();
+  const headers = Object.fromEntries(new Headers((options && options.headers) || {}));
+  await handleVercelRelay({
+    method: String((options && options.method) || 'GET'),
+    url: '/api' + parsed.pathname + parsed.search,
+    headers,
+  }, response, env);
+  return new Response(response.bytes, { status: response.statusCode, headers: response.headers });
+}
 
 function resolverFixture({ probe = async () => true, resolve = async url => ({ url: url + '/video.mp4' }), fetch } = {}) {
   const context = vm.createContext({
@@ -621,7 +652,7 @@ test('Dynamic CDN URLs extracted from an allowed embed are signed, scope-limited
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('Cloudflare Worker and Deno Relay share tickets; Uqload resolve returns real HLS and media stays on Relay', async () => {
+test('Cloudflare Worker and Vercel Relay share tickets; Uqload resolves and streams media through Serverless routes', async () => {
   const { default: worker } = await import('../worker-addon.js');
   const originalFetch = globalThis.fetch;
   const secret = 'cross-service-hmac-shared-secret-longer-than-32-bytes';
@@ -629,21 +660,21 @@ test('Cloudflare Worker and Deno Relay share tickets; Uqload resolve returns rea
   const embed = 'https://uqload.vc/embed-22hj3yn68pjn.html';
   const master = 'https://uqload-cdn.asset-example.net/hls/master.m3u8?signature=real';
   const segment = 'https://uqload-segments.asset-example.org/hls/chunk-0001.ts?signature=segment';
+  const env = { STARDIMA_PROXY_SECRET: secret, STARDIMA_RELAY_URL: relayOrigin };
   const upstream = [];
   globalThis.fetch = async (input, options = {}) => {
     const url = String(input);
-    if (url.startsWith(relayOrigin + '/relay/v1/')) {
-      return relayHandler.handleRelayRequest(new Request(url, options), secret);
-    }
+    if (url.startsWith(relayOrigin + '/relay/v1/')) return dispatchVercelRelay(url, options, env);
     upstream.push({ url, headers: options.headers, redirect: options.redirect });
     if (url === embed) return new Response(`<script>file="${master}"</script>`);
     if (url === master) return new Response(`#EXTM3U\n#EXTINF:6,\n${segment}\n#EXT-X-ENDLIST\n`, {
       headers: { 'content-type': 'application/vnd.apple.mpegurl' },
     });
-    if (url === segment) return new Response(new Uint8Array([0x47, 8, 9]), { headers: { 'content-type': 'video/mp2t' } });
+    if (url === segment) return new Response(new Uint8Array([0x47, 8, 9]), { status: 206, headers: {
+      'content-type': 'video/mp2t', 'content-range': 'bytes 0-2/100', 'accept-ranges': 'bytes',
+    } });
     throw new Error('Unexpected Uqload upstream ' + new URL(url).hostname);
   };
-  const env = { STARDIMA_PROXY_SECRET: secret, STARDIMA_RELAY_URL: relayOrigin };
   try {
     const resolvePath = `/resolve/${encodeURIComponent(embed)}`;
     const resolvedResponse = await worker.fetch(new Request('https://addon.example' + resolvePath), env, {});
@@ -670,16 +701,18 @@ test('Cloudflare Worker and Deno Relay share tickets; Uqload resolve returns rea
     assert.match(cloudPlaylist, /https:\/\/addon\.example\/proxy\?u=/);
     assert.ok(!cloudPlaylist.includes(relayOrigin + '/relay/v1/media'));
 
-    const playlistResponse = await relayHandler.handleRelayRequest(new Request(location), secret);
+    const playlistResponse = await globalThis.fetch(location);
     assert.equal(playlistResponse.status, 200);
     const playlist = await playlistResponse.text();
     const relaySegmentUrl = playlist.split(/\r?\n/).find(line => line.startsWith(relayOrigin + '/relay/v1/media?t='));
-    assert.ok(relaySegmentUrl, 'Relay rewrites HLS segment links to its own signed media endpoint');
-    const mediaResponse = await relayHandler.handleRelayRequest(new Request(relaySegmentUrl), secret);
-    assert.equal(mediaResponse.status, 200);
+    assert.ok(relaySegmentUrl, 'Vercel Relay rewrites HLS segments to its own signed media endpoint');
+    const mediaResponse = await globalThis.fetch(relaySegmentUrl, { headers: { Range: 'bytes=0-2' } });
+    assert.equal(mediaResponse.status, 206);
+    assert.equal(mediaResponse.headers.get('content-range'), 'bytes 0-2/100');
     assert.equal((await mediaResponse.arrayBuffer()).byteLength, 3);
     assert.ok(upstream.every(call => call.redirect === 'manual'));
     assert.equal(upstream.find(call => call.url === segment).headers.get('referer'), 'https://uqload.vc/');
+    assert.equal(upstream.find(call => call.url === segment).headers.get('range'), 'bytes=0-2');
   } finally { globalThis.fetch = originalFetch; }
 });
 

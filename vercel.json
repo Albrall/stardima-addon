@@ -1,0 +1,9 @@
+{
+  "rewrites": [
+    { "source": "/health", "destination": "/api/health" },
+    { "source": "/relay/v1/:path*", "destination": "/api/relay/v1/:path*" }
+  ],
+  "functions": {
+    "api/relay/v1/[...path].js": { "maxDuration": 60 }
+  }
+}

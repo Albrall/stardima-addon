@@ -318,19 +318,19 @@ async function checkTargetEpisode() {
         const luluRelay = provider === 'Lulustream' && relayUrl
           && streamUrl.origin === relayUrl.origin && streamUrl.pathname === '/relay/v1/embed';
         if (provider === 'Lulustream') source.transport = luluRelay
-          ? 'deno-relay' : streamUrl.origin === addonOrigin ? 'cloudflare-proxy' : 'direct-media';
+          ? 'private-relay' : streamUrl.origin === addonOrigin ? 'cloudflare-proxy' : 'direct-media';
         const headers = stream.behaviorHints?.proxyHeaders?.request || {};
         const loaded = await loadMediaPlaylist(stream.url, headers);
         const loadedUrl = new URL(loaded.url);
         if (luluRelay && (loadedUrl.origin !== relayUrl.origin
             || !['/relay/v1/embed', '/relay/v1/media'].includes(loadedUrl.pathname))) {
-          throw new Error('Lulustream playlist left the configured Deno Relay routes');
+          throw new Error('Lulustream playlist left the configured private Relay routes');
         }
         const assertRelayMediaUrl = value => {
           if (!luluRelay) return;
           const target = new URL(value, loaded.url);
           if (target.origin !== relayUrl.origin || target.pathname !== '/relay/v1/media') {
-            throw new Error('Lulustream HLS resource is not a signed Deno Relay media route');
+            throw new Error('Lulustream HLS resource is not a signed Relay media route');
           }
         };
         source.playlistRoute = luluRelay ? loadedUrl.pathname : undefined;
@@ -607,7 +607,7 @@ async function check(id, source) {
   console.log(`::${row.ok ? 'notice' : 'error'} title=Playback sample::${JSON.stringify(row)}`);
 }
 try {
-  if (relayOnly && !relayUrl) throw new Error('Set STARDIMA_RELAY_URL to the configured Deno Relay origin');
+  if (relayOnly && !relayUrl) throw new Error('Set STARDIMA_RELAY_URL to the configured private Relay origin');
   if (relayOnly) {
     const { data: health } = await get('/health');
     report.workerRelayConfigured = health.privateRelayConfigured === true;

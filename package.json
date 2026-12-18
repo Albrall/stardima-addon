@@ -8,8 +8,8 @@
   "scripts": {
     "start": "node serve-worker.js",
     "build": "node src/build-worker.js",
-    "check": "node --check serve-worker.js && node --check worker-addon.js",
-    "test": "node --test tools/unit-test.js tools/playback-integration-test.js",
+    "check": "node --check serve-worker.js && node --check worker-addon.js && node --check deploy/vercel/relay-adapter.js && node --check api/health.js && node --check 'api/relay/v1/[...path].js'",
+    "test": "node --test tools/unit-test.js tools/playback-integration-test.js tools/vercel-relay-test.js",
     "census:dima": "node tools/census-dima.js",
     "refresh:catalogs": "node src/build-index.js && node tools/census-dima.js",
     "audit:dima": "node tools/audit-dima.js",
