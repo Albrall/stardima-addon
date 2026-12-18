@@ -39,10 +39,16 @@ jobs:
       - name: Verify bundle syntax
         run: npm run check
 
-      - name: Build and verify Deno Relay bundle
+      - name: Build and verify Deno Relay upload tree
         run: |
           node --check deploy/deno/main.js
+          rm -rf deno-upload
+          mkdir -p deno-upload/src
+          cp worker-addon.js deno-upload/
           node src/build-relay.js deno-upload/relay-addon.js
+          cp deploy/deno/main.js deno-upload/src/main.js
+          test -f deno-upload/src/main.js
+          node --check deno-upload/src/main.js
           node --check deno-upload/relay-addon.js
 
       - name: Setup Deno CLI
