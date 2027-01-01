@@ -98,30 +98,51 @@ async function resolveUnknownExternal(idArg, type) {
     return hit.v ? hit.v + (imdb[2] ? ':' + imdb[2] + ':' + imdb[3] : '') : null;
   }
   let slug = null;
-  try {
-    const r = await fetchT('https://cinemeta-live.strem.io/meta/' + type + '/' + imdb[1] + '.json',
-      { headers: { Accept: 'application/json' } }, 3500);
-    const j = r.ok ? await r.json().catch(() => null) : null;
-    const name = j && j.meta && (j.meta.name || j.meta.title);
-    if (name) slug = await slugByTitle(name, type);
-  } catch (e) { /* unknown id stays unknown */ }
+  // Cinemeta sometimes files a work under the other type (or with no name
+  // under the requested type); try both before giving up.
+  for (const t of [type, type === 'movie' ? 'series' : 'movie']) {
+    if (slug) break;
+    try {
+      const r = await fetchT('https://cinemeta-live.strem.io/meta/' + t + '/' + imdb[1] + '.json',
+        { headers: { Accept: 'application/json' } }, 3500);
+      const j = r.ok ? await r.json().catch(() => null) : null;
+      const name = j && j.meta && (j.meta.name || j.meta.title);
+      if (name) slug = await slugByTitle(name, type) || await slugByTitle(name, t);
+    } catch (e) { /* unknown id stays unknown */ }
+  }
   _cache.set(ck, { t: Date.now(), v: slug });
   return slug ? slug + (imdb[2] ? ':' + imdb[2] + ':' + imdb[3] : '') : null;
 }
+// Title variants for matching across catalogs: punctuation/space collapse,
+// season/part suffixes (Arabic + English), parentheticals, year suffixes.
+function titleVariants(title) {
+  const base = normTitle(title).replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  const out = new Set([base]);
+  const strip = (x) => x
+    .replace(/\b(season|part|series)\s*\d+\b/g, ' ')
+    .replace(/(الموسم|الجزء|الحلقه|حلقه)\s*\d+/g, ' ')
+    .replace(/\b(19|20)\d{2}\b/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+  out.add(strip(base));
+  out.add(strip(base.replace(/\([^)]*\)/g, ' ')));
+  return [...out].filter(Boolean);
+}
 async function slugByTitle(title, type, excludeSlug = null) {
-  const want = normTitle(title);
+  const wants = titleVariants(title);
+  const want = wants[0] || '';
   if (!want) return null;
-  const rows = indexRows().filter(r => r.type === type && r.slug !== excludeSlug);
-  const exact = rows.find(r => r.n === want);
+  const rows = indexRows().filter(r => r.type === type && r.slug !== excludeSlug)
+    .map(r => ({ ...r, vs: titleVariants(r.title) }));
+  const exact = rows.find(r => r.vs.some(v => wants.includes(v)));
   if (exact) return exact.slug;
   try {
     const found = await withTimeout(searchCatalog(title), 3500, []);
     const cands = (found || []).filter(x => x.type === type && x.slug && x.slug !== excludeSlug);
-    const scored = cands.map(x => ({ x, n: normTitle(x.title) }))
-      .filter(({ n }) => n === want || n.includes(want) || want.includes(n));
+    const scored = cands.map(x => ({ x, vs: titleVariants(x.title) }))
+      .filter(({ vs }) => vs.some(v => wants.some(w => v === w || v.includes(w) || w.includes(v))));
     if (scored.length) return scored[0].x.slug;
   } catch (e) { /* fall through */ }
-  const contains = rows.filter(r => r.n.includes(want) || want.includes(r.n));
+  const contains = rows.filter(r => r.vs.some(v => wants.some(w => v.includes(w) || w.includes(v))));
   return contains.length === 1 ? contains[0].slug : null;
 }
 // A catalog slug whose upstream page died/renamed: search upstream by the
