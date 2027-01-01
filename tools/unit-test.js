@@ -1595,3 +1595,50 @@ test('Unified catalog/search includes native Dima and keeps stable legacy routes
     }
   } finally { globalThis.fetch = original; }
 });
+
+test('Redesigned player episode list: no language-switcher title, no null episode', async () => {
+  const originalFetch = globalThis.fetch;
+  const anchors = [
+    '<a href="/tvshow/695bf9d54aa0a/play/68274">Go to English</a>',
+    '<a href="/tvshow/695bf9d54aa0a/play/68275">2 الحلقة 2 الحلقة 2</a>',
+    '<a href="/tvshow/695bf9d54aa0a/play/68275">2 الحلقة 2 الحلقة 2</a>',
+    '<a href="/tvshow/695bf9d54aa0a/play/68276">3 الحلقة 3 الحلقة 3</a>',
+  ].join('');
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/tvshow/695bf9d54aa0a') {
+      return new Response('<meta property="og:title" content="أبطال المروحيات">'
+        + '<a href="/tvshow/695bf9d54aa0a/play/68274">play</a>');
+    }
+    if (url.pathname === '/tvshow/695bf9d54aa0a/play/68274') return new Response(anchors);
+    throw new Error('Unexpected source request ' + url.pathname);
+  };
+  try {
+    const meta = await stardima.getSeriesMeta('695bf9d54aa0a', { strict: true });
+    assert.deepEqual(meta.videos.map(v => [v.episodeId, v.episode, v.title]), [
+      ['68274', 1, 'الحلقة 1'],
+      ['68275', 2, 'الحلقة 2'],
+      ['68276', 3, 'الحلقة 3'],
+    ]);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Redesigned search cards keep their real title and poster', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/search') {
+      return new Response('<a href="/tvshow/695bf9d54aa0a">'
+        + '<img src="https://www.stardima.com/storage/covers/abtal.png" alt="Poster for أبطال المروحيات">'
+        + '<h3>أبطال المروحيات</h3></a>'
+        + '<a href="/tvshow/695bf9d54aa0a"></a>');
+    }
+    throw new Error('Unexpected source request ' + url.pathname);
+  };
+  try {
+    const hits = await stardima.searchCatalog('ابطال المروحيات');
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].title, 'أبطال المروحيات');
+    assert.ok(hits[0].poster.endsWith('/abtal.png'));
+  } finally { globalThis.fetch = originalFetch; }
+});
