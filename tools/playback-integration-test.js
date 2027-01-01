@@ -251,13 +251,15 @@ test('Full stream route puts direct Stardima links first, keeps cloud fallbacks,
   const two = await request('/stream/series/stardima:show:102.json');
   assert.equal(stats().metaCalls, 1, 'Reuse raw metadata from the detail screen and next episode');
   assert.equal(stats().peak, 2, 'Both editions should fetch concurrently');
-  assert.equal(one.streams.length, 5, 'Two Stardima direct/proxy pairs and one eligible Dima backup');
+  assert.equal(one.streams.length, 7, 'Two Stardima direct/proxy/external triples and one eligible Dima backup');
   assert.equal(one.streams[0].url, 'https://host.example.net/101.mp4');
   assert.ok(one.streams[0].name.includes('مباشر'));
   assert.ok(one.streams[1].url.startsWith('https://host.example.net/201'), 'Second Stardima direct stream follows before either cloud fallback');
   assert.ok(one.streams[2].url.startsWith('https://addon.example/proxy/embed?'), 'Cloud fallback follows the successful direct links');
-  assert.equal(one.streams[4].name, 'ديما تون · مباشر — خيار احتياطي');
-  assert.equal(one.streams[4].url, 'https://media.example/test-1.mp4');
+  const dima = one.streams.find(s => s.name === 'ديما تون · مباشر — خيار احتياطي');
+  assert.ok(dima, 'Eligible Dima backup is present');
+  assert.equal(dima.url, 'https://media.example/test-1.mp4');
+  assert.ok(one.streams.slice(-2).every(s => s.externalUrl), 'External-open rows are last-resort');
   for (let i = 0; i < one.streams.length; i++) {
     assert.equal(one.streams[i].behaviorHints.bingeGroup, two.streams[i].behaviorHints.bingeGroup);
     assert.ok(one.streams[i].behaviorHints.filename.endsWith('S01E01.mp4'));
@@ -278,7 +280,7 @@ test('Dima is not promoted for excluded mappings or missing/mismatched exact par
   ]) {
     const { request } = routerFixture(options);
     const result = await request('/stream/series/stardima:show:101.json');
-    assert.equal(result.streams.length, 4, JSON.stringify(options));
+    assert.equal(result.streams.length, 6, JSON.stringify(options));
     assert.ok(result.streams[0].url.startsWith('https://host.example.net/101'),
       'Without an eligible mapping and both exact coordinates, the usual Stardima source stays first');
     assert.ok(!result.streams.some(stream => stream.name === 'ديما تون · مباشر — خيار احتياطي'), JSON.stringify(options));
@@ -302,7 +304,7 @@ test('Stardima outages retain an eligible Dima backup; login/pending notices rem
 test('Verified Lulustream media is emitted as an in-app URL, not flagged as dead or external', async () => {
   const { request } = routerFixture({ serverName: 'Lulustream', serverHealthValue: 'ok' });
   const result = await request('/stream/series/stardima:show:101.json');
-  const lulu = result.streams.filter(s => /lulustream/i.test(s.name || ''));
+  const lulu = result.streams.filter(s => /lulustream/i.test(s.name || '') && !s.externalUrl);
   assert.equal(lulu.length, 4, 'Both editions expose verified direct and cloud in-app choices');
   for (const stream of lulu) {
     assert.ok(stream.url, 'Nuvio needs a media URL, not an external web page');
