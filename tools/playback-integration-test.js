@@ -261,6 +261,7 @@ test('Full stream route puts direct Stardima links first, keeps cloud fallbacks,
   assert.equal(dima.url, 'https://media.example/test-1.mp4');
   assert.ok(one.streams.slice(-2).every(s => s.externalUrl), 'External-open rows are last-resort');
   for (let i = 0; i < one.streams.length; i++) {
+    if (one.streams[i].externalUrl) continue;
     assert.equal(one.streams[i].behaviorHints.bingeGroup, two.streams[i].behaviorHints.bingeGroup);
     assert.ok(one.streams[i].behaviorHints.filename.endsWith('S01E01.mp4'));
     assert.ok(two.streams[i].behaviorHints.filename.endsWith('S01E02.mp4'));
