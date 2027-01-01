@@ -198,7 +198,12 @@ async function resolveHostInner(embedUrl, depth) {
       Accept: 'text/html,application/xhtml+xml',
     });
     const fetched = await fetchAllowed(embedUrl, { headers: pageHeaders }, 12000);
-    if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
+    if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) {
+      if (!fetched.forbidden && !fetched.tooManyRedirects) {
+        try { console.warn('[resolve] embed fetch failed', { host: new URL(embedUrl).hostname, status: fetched.response.status }); } catch (e) { /* logging only */ }
+      }
+      return null;
+    }
     html = await readResponseText(fetched.response, { maxBytes: 2 * 1024 * 1024, deadline: fetched.deadline });
     effective = fetched.url;
   } catch (e) { return null; }

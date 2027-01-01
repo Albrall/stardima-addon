@@ -1496,7 +1496,10 @@ async function resolveViaRelay(embedUrl, env) {
       headers: { Authorization: 'Bearer ' + settings.secret, Accept: 'application/json' },
       signal: AbortSignal.timeout(12000),
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      console.warn('[direct] relay resolve failed', { status: response.status });
+      return null;
+    }
     const data = await response.json();
     if (!data || !['hls', 'mp4'].includes(data.type) || !isSafeResolvedMedia(data.url)
         || /\/taunt\/promo\//i.test(data.url)) return null;
@@ -1509,21 +1512,32 @@ async function resolveViaRelay(embedUrl, env) {
   } catch (e) { return null; }
 }
 const _directCache = new Map();
+const _directFlights = new Map();
 async function resolveDirect(embedUrl, env) {
   const key = String(embedUrl || '');
   const hit = _directCache.get(key);
-  if (hit && Date.now() - hit.t < 10 * 60 * 1000) return hit.v;
-  // Race relay-egress resolution against Worker-egress resolution: whichever
-  // egress Uqload is not blocking today wins; media bytes stay direct.
-  const attempts = [
-    withTimeout(resolveViaRelay(embedUrl, env), 7000, null),
-    withTimeout(Promise.resolve().then(() => resolveHost(embedUrl)), 7000, null),
-  ];
-  let direct = null;
-  await Promise.all(attempts.map(p => p.then(v => { if (!direct && v && v.url) direct = v; }).catch(() => {})));
-  if (direct) _directCache.set(key, { t: Date.now(), v: direct });
-  if (_directCache.size > 500) _directCache.delete(_directCache.keys().next().value);
-  return direct;
+  // Successes cache 10m; failures only 45s, just long enough to stop a burst of
+  // stream requests for the same episode hammering both egresses at once.
+  if (hit && Date.now() - hit.t < (hit.v ? 10 * 60 * 1000 : 45 * 1000)) return hit.v;
+  let flight = _directFlights.get(key);
+  if (!flight) {
+    flight = (async () => {
+      // Sequential, Relay egress first, Worker egress only on failure. Racing
+      // both doubled embed fetches per request, and Uqload throttles datacenter
+      // egress by volume — the race was deepening the block it tried to dodge
+      // (direct row fell to 1/18 while a residential egress resolved in ~1s).
+      let direct = await withTimeout(resolveViaRelay(embedUrl, env), 8000, null).catch(() => null);
+      if (!direct || !direct.url) {
+        direct = await withTimeout(Promise.resolve().then(() => resolveHost(embedUrl)), 6000, null).catch(() => null);
+      }
+      if (!direct || !direct.url) console.warn('[direct] resolution failed on both egresses');
+      _directCache.set(key, { t: Date.now(), v: direct && direct.url ? direct : null });
+      if (_directCache.size > 500) _directCache.delete(_directCache.keys().next().value);
+      return direct && direct.url ? direct : null;
+    })().finally(() => _directFlights.delete(key));
+    _directFlights.set(key, flight);
+  }
+  return flight;
 }
 async function relayEmbedUrl(embedUrl, env) {
   const settings = relaySettings(env);
@@ -2355,7 +2369,9 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           if (health === 'bad') failed.push(srv);
           const marks = qh ? ' · ' + arabicNum(qh) + 'p' : '';
           let direct = null;
-          try { direct = await resolveDirect(srv.embedUrl, env); } catch (e) { direct = null; }
+          // Reuse the ordering probe's resolved URL when it verified: zero extra
+          // embed fetches. Only resolve fresh when the probe could not.
+          try { direct = serverResolved(srv) || await resolveDirect(srv.embedUrl, env); } catch (e) { direct = null; }
           if (direct && direct.url && ['hls', 'mp4'].includes(direct.type)
               && isSafePublicHttpsUrl(direct.url) && !/\/taunt\/promo\//i.test(direct.url)) {
             const requestHeaders = mediaRequestHeaders(direct.referer || 'https://uqload.vc/', {
