@@ -1508,6 +1508,23 @@ async function resolveViaRelay(embedUrl, env) {
     return { url: normalizedMediaUrl(data.url), type: data.type, referer };
   } catch (e) { return null; }
 }
+const _directCache = new Map();
+async function resolveDirect(embedUrl, env) {
+  const key = String(embedUrl || '');
+  const hit = _directCache.get(key);
+  if (hit && Date.now() - hit.t < 10 * 60 * 1000) return hit.v;
+  // Race relay-egress resolution against Worker-egress resolution: whichever
+  // egress Uqload is not blocking today wins; media bytes stay direct.
+  const attempts = [
+    withTimeout(resolveViaRelay(embedUrl, env), 7000, null),
+    withTimeout(Promise.resolve().then(() => resolveHost(embedUrl)), 7000, null),
+  ];
+  let direct = null;
+  await Promise.all(attempts.map(p => p.then(v => { if (!direct && v && v.url) direct = v; }).catch(() => {})));
+  if (direct) _directCache.set(key, { t: Date.now(), v: direct });
+  if (_directCache.size > 500) _directCache.delete(_directCache.keys().next().value);
+  return direct;
+}
 async function relayEmbedUrl(embedUrl, env) {
   const settings = relaySettings(env);
   if (!settings || !isRelayEmbedUrl(embedUrl)) return null;
@@ -2334,14 +2351,11 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         // to Nuvio with the provider's Referer. Some Workers fail the media probe even
         // when a client-side player can fetch the same URL. Never expose the known
         // promo path; retain a Cloudflare-only row as an independent fallback.
-        if (isUqload && health !== 'ok') {
+        if (isUqload) {
           if (health === 'bad') failed.push(srv);
           const marks = qh ? ' · ' + arabicNum(qh) + 'p' : '';
           let direct = null;
-          try {
-            direct = await withTimeout(resolveViaRelay(srv.embedUrl, env), 4500, null);
-            if (!direct) direct = await withTimeout(resolveHost(srv.embedUrl), 4500, null);
-          } catch (e) { direct = null; }
+          try { direct = await resolveDirect(srv.embedUrl, env); } catch (e) { direct = null; }
           if (direct && direct.url && ['hls', 'mp4'].includes(direct.type)
               && isSafePublicHttpsUrl(direct.url) && !/\/taunt\/promo\//i.test(direct.url)) {
             const requestHeaders = mediaRequestHeaders(direct.referer || 'https://uqload.vc/', {
