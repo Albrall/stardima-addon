@@ -770,4 +770,4 @@ async function getCatalogChunk(type, chunk) {
   return items;
 }
 
-module.exports = { BASE, compactPoster, decodePoster, byTitleAr, arKey, normTitle, TMDB_W500, getCatalog, searchCatalog, getSeriesMeta, getMovieMeta, getEpisodeLink, getHtml, getJson, decodeEntities, getLastPages, getCatalogChunk, CHUNK_PAGES, absPoster };
+module.exports = { BASE, compactPoster, decodePoster, byTitleAr, arKey, normTitle, TMDB_W500, getCatalog, searchCatalog, getSeriesMeta, getMovieMeta, getEpisodeLink, getHtml, getJson, listingRows, listingLastPage, decodeEntities, getLastPages, getCatalogChunk, CHUNK_PAGES, absPoster };

@@ -447,13 +447,12 @@ test('Catalog snapshot scanner accepts a complete census and rejects partial or 
     { pagination: { last_page: 3, total: 3 }, videos: [{ url: '/tvshow/two', title: 'Ben 10', poster_url: '/two.jpg' }] },
     { pagination: { last_page: 3, total: 3 }, videos: [{ url: '/movie/three', title: 'توم وجيري', poster_url: '/three.jpg' }] },
   ];
-  const jsonResponse = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
   const fetchPages = async input => {
     const page = Number(new URL(String(input)).searchParams.get('page'));
-    return jsonResponse(pages[page - 1]);
+    return pages[page - 1];
   };
   const complete = await catalogBuilder.build('mosalsalat', 'series', {
-    base: 'https://catalog.example', fetchImpl: fetchPages, concurrency: 2,
+    base: 'https://catalog.example', getJsonImpl: fetchPages, concurrency: 2,
     attempts: 1, retryDelay: 0, pageDelay: 0, onProgress() {},
   });
   assert.equal(complete.count, 3);
@@ -461,33 +460,91 @@ test('Catalog snapshot scanner accepts a complete census and rejects partial or 
 
   const missingPage = async input => {
     const page = Number(new URL(String(input)).searchParams.get('page'));
-    if (page === 2) return new Response('unavailable', { status: 503 });
-    return jsonResponse(pages[page - 1]);
+    if (page === 2) throw new Error('HTTP 503');
+    return pages[page - 1];
   };
   await assert.rejects(catalogBuilder.build('mosalsalat', 'series', {
-    base: 'https://catalog.example', fetchImpl: missingPage, concurrency: 1,
+    base: 'https://catalog.example', getJsonImpl: missingPage, concurrency: 1,
     attempts: 2, retryDelay: 0, pageDelay: 0,
   }), /page 2 failed after 2 attempt/);
 
   const changingPage = async input => {
     const page = Number(new URL(String(input)).searchParams.get('page'));
-    if (page === 1) return jsonResponse({ pagination: { last_page: 2, total: 2 }, videos: pages[0].videos });
-    return jsonResponse({ pagination: { last_page: 3, total: 3 }, videos: pages[1].videos });
+    if (page === 1) return { pagination: { last_page: 2, total: 2 }, videos: pages[0].videos };
+    return { pagination: { last_page: 3, total: 3 }, videos: pages[1].videos };
   };
   await assert.rejects(catalogBuilder.build('mosalsalat', 'series', {
-    base: 'https://catalog.example', fetchImpl: changingPage, concurrency: 1,
+    base: 'https://catalog.example', getJsonImpl: changingPage, concurrency: 1,
     attempts: 1, retryDelay: 0, pageDelay: 0,
   }), /pagination changed/);
 
   const shortPageWithoutTotals = async input => {
     const page = Number(new URL(String(input)).searchParams.get('page'));
-    if (page === 1) return jsonResponse({ pagination: { last_page: 2 }, videos: pages[0].videos });
-    return jsonResponse({ pagination: { last_page: 2 }, videos: [] });
+    if (page === 1) return { pagination: { last_page: 2 }, videos: pages[0].videos };
+    return { pagination: { last_page: 2 }, videos: [] };
   };
   await assert.rejects(catalogBuilder.build('mosalsalat', 'series', {
-    base: 'https://catalog.example', fetchImpl: shortPageWithoutTotals, concurrency: 1,
+    base: 'https://catalog.example', getJsonImpl: shortPageWithoutTotals, concurrency: 1,
     attempts: 1, retryDelay: 0, pageDelay: 0,
   }), /invalid last-page size/);
+});
+
+test('Catalog builder normalizes Inertia and HTML listings with unknown total and variable page sizes', async () => {
+  assert.equal(typeof stardima.listingRows, 'function');
+  assert.equal(typeof stardima.listingLastPage, 'function');
+  assert.equal(catalogBuilder.DEFAULT_CONCURRENCY, 2);
+  assert.ok(catalogBuilder.DEFAULT_PAGE_DELAY >= 300);
+
+  // Inertia shape as getJson returns it: props spread at the top level, the
+  // paginator nested under props.videos, no total. Page sizes vary (2, 1, 1)
+  // and the last page is short; both must be accepted.
+  const inertiaRow = slug => ({ slug, title: 'عمل ' + slug, poster_url: '/' + slug + '.jpg', year: 2001 });
+  const inertiaPages = {
+    1: ['one', 'two'], 2: ['three'], 3: ['four'],
+  };
+  const getInertia = async input => {
+    const page = Number(new URL(String(input)).searchParams.get('page'));
+    const props = { videos: { data: inertiaPages[page].map(inertiaRow), last_page: 3, current_page: page } };
+    return { ...props, __inertia: { props, version: 'fixture' } };
+  };
+  const fromInertia = await catalogBuilder.build('mosalsalat', 'series', {
+    base: 'https://catalog.example', getJsonImpl: getInertia, concurrency: 2,
+    attempts: 1, retryDelay: 0, pageDelay: 0, onProgress() {},
+  });
+  assert.equal(fromInertia.last_page, 3);
+  assert.equal(fromInertia.count, 4);
+  assert.deepEqual(fromInertia.items.map(row => row[0]).sort(), ['four', 'one', 'three', 'two']);
+
+  const normalized = catalogBuilder.normalizeListing(await getInertia('https://catalog.example/mosalsalat?page=2'), 2);
+  assert.deepEqual(normalized.pagination, { last_page: 3, total: null, current_page: 2 });
+  assert.deepEqual(normalized.videos.map(row => row.url), ['/tvshow/three']);
+
+  // HTML fallback shape: no Inertia props, cards scraped from markup and
+  // last_page read from pagination links.
+  const card = slug => `<a href="/tvshow/${slug}"><h3>عمل ${slug}</h3></a>`;
+  const getHtmlListing = async input => {
+    const page = Number(new URL(String(input)).searchParams.get('page'));
+    const cards = page === 1 ? card('alpha') + card('beta') : card('gamma');
+    return { __html: `<html><body>${cards}<a href="/mosalsalat?page=2">2</a></body></html>` };
+  };
+  const fromHtml = await catalogBuilder.build('mosalsalat', 'series', {
+    base: 'https://catalog.example', getJsonImpl: getHtmlListing, concurrency: 1,
+    attempts: 1, retryDelay: 0, pageDelay: 0, onProgress() {},
+  });
+  assert.equal(fromHtml.last_page, 2);
+  assert.deepEqual(fromHtml.items.map(row => row[0]).sort(), ['alpha', 'beta', 'gamma']);
+
+  // An empty non-last page is still fatal even with variable page sizes.
+  const emptyMiddle = async input => {
+    const page = Number(new URL(String(input)).searchParams.get('page'));
+    const rows = page === 2 ? [] : [inertiaRow('p' + page)];
+    const props = { videos: { data: rows, last_page: 3, current_page: page } };
+    return { ...props, __inertia: { props } };
+  };
+  await assert.rejects(catalogBuilder.build('mosalsalat', 'series', {
+    base: 'https://catalog.example', getJsonImpl: emptyMiddle, concurrency: 1,
+    attempts: 1, retryDelay: 0, pageDelay: 0,
+  }), /empty page in multi-page listing/);
 });
 
 test('Strict paginated scans reject missing pages, changing totals, and boundary churn', async () => {

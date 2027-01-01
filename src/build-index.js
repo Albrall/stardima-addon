@@ -1,9 +1,13 @@
 /* Build a complete, compact catalog snapshot for embedding in the Worker.
  * A failed page, changing pagination boundary, duplicate slug, or partial response
- * is fatal: no snapshot is written unless both scans finish cleanly. */
+ * is fatal: no snapshot is written unless both scans finish cleanly.
+ * Upstream listings are Laravel + Inertia: getJson returns Inertia props (or
+ * raw HTML when no props are embedded), not the old {videos,pagination} JSON,
+ * and no reliable total is exposed. Each page is normalized into the shape
+ * scanListing validates, with total left unknown (null). */
 const fs = require('fs');
 const path = require('path');
-const { BASE, absPoster } = require('./lib/stardima');
+const { BASE, absPoster, getJson, listingRows, listingLastPage } = require('./lib/stardima');
 const { scanListing, pageInfo } = require('./lib/paginated-scan');
 
 const POSTER_PREFIX = BASE + '/storage/';
@@ -34,29 +38,40 @@ function packPoster(p) {
   if (!abs) return '';
   return abs.startsWith(POSTER_PREFIX) ? abs.slice(POSTER_PREFIX.length) : '!' + abs;
 }
-async function jget(u, fetchImpl = fetch) {
-  const r = await fetchImpl(u, {
-    headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'User-Agent': 'Mozilla/5.0' },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!r.ok) {
-    await r.body?.cancel();
-    throw new Error('HTTP ' + r.status);
-  }
-  return r.json();
+// Polite defaults for a full-library census against the live upstream.
+const DEFAULT_CONCURRENCY = 2;
+const DEFAULT_PAGE_DELAY = 300;
+
+// Normalize one getJson listing result (Inertia props, HTML fallback, or the
+// legacy {videos,pagination} JSON) into the shape scanListing validates.
+// total is unknown for Inertia/HTML listings, so it stays null: scanListing
+// then checks last_page stability, non-empty pages, duplicate slugs and the
+// boundary recheck instead of an exact row count.
+function normalizeListing(data, page) {
+  return {
+    videos: listingRows(data),
+    pagination: { last_page: listingLastPage(data), total: null, current_page: page },
+  };
 }
 
 async function build(ep, label, options = {}) {
   const base = String(options.base || BASE).replace(/\/+$/, '');
-  const fetchImpl = options.fetchImpl || fetch;
-  const concurrency = Math.max(1, Math.floor(Number(options.concurrency) || 5));
+  const getJsonImpl = options.getJsonImpl || getJson;
+  const concurrency = Math.max(1, Math.floor(Number(options.concurrency) || DEFAULT_CONCURRENCY));
   const attempts = Math.max(1, Math.floor(Number(options.attempts) || 3));
   const retryDelay = Math.max(0, Number(options.retryDelay ?? 800));
-  const pageDelay = Math.max(0, Number(options.pageDelay ?? 120));
+  const pageDelay = Math.max(0, Number(options.pageDelay ?? DEFAULT_PAGE_DELAY));
   const onProgress = options.onProgress || (() => {});
   const scan = await scanListing({
     label,
-    fetchPage: page => jget(`${base}/${ep}?page=${page}`, fetchImpl),
+    fetchPage: async page => normalizeListing(
+      await getJsonImpl(`${base}/${ep}?page=${page}`, `${base}/${ep}`), page),
+    // Page sizes may vary between Inertia/HTML listing pages (card scraping
+    // de-duplicates; featured rows appear on one page only), and the last
+    // page is normally short. With no known total, exact page-size equality
+    // would reject a complete census; see scanListing for what still guards
+    // completeness in this mode.
+    allowVariablePageSize: true,
     keyOf: video => slugFromUrl(video && video.url),
     concurrency,
     attempts,
@@ -109,4 +124,4 @@ async function main() {
 if (require.main === module) {
   main().catch(e => { console.error('Catalog refresh aborted; existing snapshots were not changed:', e.message); process.exitCode = 1; });
 }
-module.exports = { build, jget, pageInfo, slugFromUrl, packPoster, writeSnapshots };
+module.exports = { build, normalizeListing, pageInfo, slugFromUrl, packPoster, writeSnapshots, DEFAULT_CONCURRENCY, DEFAULT_PAGE_DELAY };
