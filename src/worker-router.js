@@ -108,15 +108,15 @@ async function resolveUnknownExternal(idArg, type) {
   _cache.set(ck, { t: Date.now(), v: slug });
   return slug ? slug + (imdb[2] ? ':' + imdb[2] + ':' + imdb[3] : '') : null;
 }
-async function slugByTitle(title, type) {
+async function slugByTitle(title, type, excludeSlug = null) {
   const want = normTitle(title);
   if (!want) return null;
-  const rows = indexRows().filter(r => r.type === type);
+  const rows = indexRows().filter(r => r.type === type && r.slug !== excludeSlug);
   const exact = rows.find(r => r.n === want);
   if (exact) return exact.slug;
   try {
     const found = await withTimeout(searchCatalog(title), 3500, []);
-    const cands = (found || []).filter(x => x.type === type && x.slug);
+    const cands = (found || []).filter(x => x.type === type && x.slug && x.slug !== excludeSlug);
     const scored = cands.map(x => ({ x, n: normTitle(x.title) }))
       .filter(({ n }) => n === want || n.includes(want) || want.includes(n));
     if (scored.length) return scored[0].x.slug;
@@ -130,17 +130,18 @@ async function metaWithSlugFallback(slug, type) {
   const load = async (sl) => {
     try {
       const m = type === 'series' ? await streamSeriesMeta(sl) : await getMovieMeta(sl);
-      if (!m) return null;
-      if (type === 'series' && !(m.videos && m.videos.length)) return null;
-      return m;
+      return m || null;
     } catch (e) { return null; }
   };
   const first = await load(slug);
+  // A live slug with transiently empty episodes is returned as-is (and not
+  // cached by the caller) so the next visit retries; only a slug that fails
+  // to load at all is treated as dead and searched for under its title.
   if (first) return first;
   const row = indexRows().find(r => r.slug === slug && r.type === type)
     || indexRows().find(r => r.slug === slug);
   if (!row) return null;
-  const alt = await slugByTitle(row.title, type);
+  const alt = await slugByTitle(row.title, type, slug);
   if (!alt || alt === slug) return null;
   return load(alt);
 }
