@@ -86,6 +86,64 @@ function externalKeyArg(idArg, type) {
   }
   return idArg;
 }
+// Unknown external ids (alternate IMDb ids from other catalogs, stale mappings
+// after the upstream redesign) resolve by title: Cinemeta names the work, then
+// the embedded index / live upstream search finds our slug for it.
+async function resolveUnknownExternal(idArg, type) {
+  const imdb = /^(tt\d+)(?::(\d+):(\d+))?$/.exec(idArg || '');
+  if (!imdb) return null;
+  const ck = 'extTitle:' + type + ':' + imdb[1];
+  const hit = _cache.get(ck);
+  if (hit && Date.now() - hit.t < 30 * 60 * 1000) {
+    return hit.v ? hit.v + (imdb[2] ? ':' + imdb[2] + ':' + imdb[3] : '') : null;
+  }
+  let slug = null;
+  try {
+    const r = await fetchT('https://cinemeta-live.strem.io/meta/' + type + '/' + imdb[1] + '.json',
+      { headers: { Accept: 'application/json' } }, 3500);
+    const j = r.ok ? await r.json().catch(() => null) : null;
+    const name = j && j.meta && (j.meta.name || j.meta.title);
+    if (name) slug = await slugByTitle(name, type);
+  } catch (e) { /* unknown id stays unknown */ }
+  _cache.set(ck, { t: Date.now(), v: slug });
+  return slug ? slug + (imdb[2] ? ':' + imdb[2] + ':' + imdb[3] : '') : null;
+}
+async function slugByTitle(title, type) {
+  const want = normTitle(title);
+  if (!want) return null;
+  const rows = indexRows().filter(r => r.type === type);
+  const exact = rows.find(r => r.n === want);
+  if (exact) return exact.slug;
+  try {
+    const found = await withTimeout(searchCatalog(title), 3500, []);
+    const cands = (found || []).filter(x => x.type === type && x.slug);
+    const scored = cands.map(x => ({ x, n: normTitle(x.title) }))
+      .filter(({ n }) => n === want || n.includes(want) || want.includes(n));
+    if (scored.length) return scored[0].x.slug;
+  } catch (e) { /* fall through */ }
+  const contains = rows.filter(r => r.n.includes(want) || want.includes(r.n));
+  return contains.length === 1 ? contains[0].slug : null;
+}
+// A catalog slug whose upstream page died/renamed: search upstream by the
+// catalog title and retry with the current slug for the same work.
+async function metaWithSlugFallback(slug, type) {
+  const load = async (sl) => {
+    try {
+      const m = type === 'series' ? await streamSeriesMeta(sl) : await getMovieMeta(sl);
+      if (!m) return null;
+      if (type === 'series' && !(m.videos && m.videos.length)) return null;
+      return m;
+    } catch (e) { return null; }
+  };
+  const first = await load(slug);
+  if (first) return first;
+  const row = indexRows().find(r => r.slug === slug && r.type === type)
+    || indexRows().find(r => r.slug === slug);
+  if (!row) return null;
+  const alt = await slugByTitle(row.title, type);
+  if (!alt || alt === slug) return null;
+  return load(alt);
+}
 // season/episode -> the upload that actually holds that episode, the same way the
 // episode list is built, so tapping episode 5 of 12 always lands on episode 5.
 async function resolveEpisodeId(slug, season, episode) {
@@ -1874,7 +1932,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     const type = m[1];
     const requestedMetaId = decodeURIComponent(m[2]);
     // A linked work can be asked for by IMDb or TMDB — translate it to our own key.
-    const metaIdArg = externalKeyArg(requestedMetaId, type);
+    const metaIdArg = externalKeyArg(requestedMetaId, type) || await resolveUnknownExternal(requestedMetaId, type);
     if (metaIdArg == null) return notFound();
     if (metaIdArg.startsWith('dimanative-')) {
       const w = type === 'series' && dimaNativeEntries().find(w => dimaNativeKey(w) === metaIdArg);
@@ -1928,7 +1986,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     const ck = 'meta:' + type + ':' + slug + ':' + requestedMetaId;
     const hit = _cache.get(ck);
     if (hit && Date.now() - hit.t < 30 * 60 * 1000) return json(hit.v);
-    const meta = type === 'series' ? await streamSeriesMeta(slug) : type === 'movie' ? await getMovieMeta(slug) : null;
+    const meta = (type === 'series' || type === 'movie') ? await metaWithSlugFallback(slug, type) : null;
     if (!meta) return notFound();
     const responseMetaId = /^(?:tt\d+|tmdb:\d+)$/.test(requestedMetaId) ? requestedMetaId : publicId(slug);
     meta.id = responseMetaId;
@@ -2013,7 +2071,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
     let streamId = decodeURIComponent(m[2]);
     const ext = /^(?:tt\d+|tmdb:\d+)(?::(\d+):(\d+))?$/.exec(streamId);
     if (ext) {
-      const local = externalKeyArg(streamId, type);
+      const local = externalKeyArg(streamId, type) || await resolveUnknownExternal(streamId, type);
       if (!local) return streamJson({ streams: [] });
       const k = local.split(':')[0];
       if (/^jc/.test(k)) {
@@ -2279,7 +2337,9 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
               },
             });
           }
-          rows.push({
+          // Cloudflare-edge Uqload resolution 404s in production while direct
+          // and Relay play; only keep it when there is no Relay alternative.
+          if (!relayUrl) rows.push({
             name: srv.name + marks + ' · سحابي Cloudflare',
             title: (t.label ? t.label + ' · ' : '') + 'خيار مستقل عبر Cloudflare فقط؛ يتجاوز Relay ويظل مقيّدًا بالمضيف والتوقيع',
             url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}&cf=1`,
@@ -2327,7 +2387,7 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
         // Keep a true Cloudflare-only alternative for Relay-supported hosts; the
         // explicit flag prevents the Worker from redirecting it back to Deno.
         const separateRelayFallback = isLulustream || isUqload;
-        rows.push({
+        if (!(isUqload && relayUrl)) rows.push({
           name: baseName + (separateRelayFallback ? ' · سحابي Cloudflare' : ' · سحابي'),
           title: baseTitle + (separateRelayFallback
             ? ' · خيار مستقل عبر Cloudflare فقط؛ يتجاوز Relay'
