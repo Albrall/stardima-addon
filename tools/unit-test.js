@@ -1420,6 +1420,79 @@ test('Primary client uses the canonical source and rejects blank HTTP-200 metada
   } finally { globalThis.fetch = original; }
 });
 
+test('Current Inertia source pages resolve legacy series slugs and episode watch URLs safely', async () => {
+  const originalFetch = globalThis.fetch;
+  const requested = [];
+  const inertiaHtml = (component, props, url, version = 'source-version') => {
+    const page = JSON.stringify({ component, props, url, version })
+      .replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+    return `<div data-page="${page}"></div>`;
+  };
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    requested.push({ url, headers: new Headers(options.headers) });
+    if (url.pathname === '/tvshow/6b3122883f31d') {
+      return new Response('<meta property="og:title" content="جريندايزر"><a href="/tvshow/6b3122883f31d/play/107729">episode</a>');
+    }
+    if (url.pathname === '/tvshow/6b3122883f31d/play/107729') {
+      return new Response('<div data-season-id="99" data-season-number="الموسم ١"></div>'
+        + inertiaHtml('Player', { video: { id: 107729 } }, url.pathname));
+    }
+    if (url.pathname === '/series/season/99') {
+      return new Response(JSON.stringify({
+        component: 'Season', url: url.pathname, version: 'source-version',
+        props: { episodes: [{ id: 107729, episode_number: 1, title: 'جريندايزر - الحلقة 1' }] },
+      }), { headers: { 'content-type': 'application/json', 'x-inertia': 'true' } });
+    }
+    if (url.pathname === '/series/episode/107729') {
+      return new Response(inertiaHtml('Episode', {
+        episode: {
+          id: 107729, title: 'جريندايزر - الحلقة 1',
+          watch_url: 'https://v2.hyperwatching.com/watch/legacy-regression',
+        },
+        series: { title: 'جريندايزر' },
+      }, '/tvshow/6b3122883f31d/play/107729'));
+    }
+    throw new Error('Unexpected source request ' + url.pathname);
+  };
+  try {
+    const meta = await stardima.getSeriesMeta('6b1d761cd81c5', { strict: true });
+    assert.equal(meta.id, 'series:6b1d761cd81c5', 'Keep the installed catalog ID stable');
+    assert.equal(meta.slug, '6b3122883f31d', 'Use the current canonical source slug');
+    assert.equal(meta.videos[0].episodeId, '107729');
+    assert.equal(meta.videos[0].episode, 1);
+    assert.ok(requested.some(row => row.url.pathname === '/series/season/99'
+      && row.headers.get('x-inertia') === 'true'
+      && row.headers.get('x-inertia-version') === 'source-version'));
+
+    const link = await stardima.getEpisodeLink('107729');
+    assert.equal(link.watch_url, 'https://v2.hyperwatching.com/watch/legacy-regression');
+    assert.equal(link.title, 'جريندايزر - الحلقة 1');
+    await assert.rejects(stardima.getJson('https://attacker.example/private'), /invalid source URL/);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('HTML catalog fallback follows the redesigned page size and pagination', async () => {
+  const originalFetch = globalThis.fetch;
+  const pageHtml = page => {
+    const start = (page - 1) * 24;
+    const cards = Array.from({ length: 24 }, (_, i) => {
+      const n = start + i;
+      return `<a href="/tvshow/new-${n}"></a><h2>Series ${n}</h2>`;
+    }).join('');
+    return `<main>${cards}</main><nav>Page ${page} of 51 <a href="?page=51">Last</a></nav>`;
+  };
+  globalThis.fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname === '/mosalsalat') return new Response(pageHtml(Number(url.searchParams.get('page') || 1)));
+    throw new Error('Unexpected source request ' + url.pathname);
+  };
+  try {
+    const page = await stardima.getCatalog({ type: 'series', skip: 24, limit: 5 });
+    assert.deepEqual(page.map(item => item.slug), ['new-24', 'new-25', 'new-26', 'new-27', 'new-28']);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('Native Dima census uses taxonomy ownership and excludes ambiguous/blank media without guessing', () => {
   const { createLibrary, mediaUrl, episodeNumber } = require('../src/lib/dima-library.js');
   assert.equal(mediaUrl('<source src="https://cdn.example/blank.mp4">'), null);
