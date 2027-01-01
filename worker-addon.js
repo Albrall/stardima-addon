@@ -19,6 +19,7 @@ const {
   isPermittedHost, isAllowedProxyUrl, isSafePublicHttpsUrl, fetchAllowed, readResponseText, readResponseJson,
 } = __req("lib/safe-fetch.js");
 const { withTimeout, mapLimit, LruCache } = __req("lib/async-tools.js");
+const { createDirectResolver } = __req("lib/direct-resolve.js");
 
 const NAME = 'كرتون زمان';
 // Historical probes after the move off Cloudflare (2026-10-12), on Deno Deploy:
@@ -1503,10 +1504,7 @@ async function resolveViaRelay(embedUrl, env) {
       headers: { Authorization: 'Bearer ' + settings.secret, Accept: 'application/json' },
       signal: AbortSignal.timeout(12000),
     });
-    if (!response.ok) {
-      console.warn('[direct] relay resolve failed', { status: response.status });
-      return null;
-    }
+    if (!response.ok) return null;
     const data = await response.json();
     if (!data || !['hls', 'mp4'].includes(data.type) || !isSafeResolvedMedia(data.url)
         || /\/taunt\/promo\//i.test(data.url)) return null;
@@ -1518,34 +1516,36 @@ async function resolveViaRelay(embedUrl, env) {
     return { url: normalizedMediaUrl(data.url), type: data.type, referer };
   } catch (e) { return null; }
 }
-const _directCache = new Map();
-const _directFlights = new Map();
-async function resolveDirect(embedUrl, env) {
-  const key = String(embedUrl || '');
-  const hit = _directCache.get(key);
-  // Successes cache 10m; failures only 45s, just long enough to stop a burst of
-  // stream requests for the same episode hammering both egresses at once.
-  if (hit && Date.now() - hit.t < (hit.v ? 10 * 60 * 1000 : 45 * 1000)) return hit.v;
-  let flight = _directFlights.get(key);
-  if (!flight) {
-    flight = (async () => {
-      // Sequential, Relay egress first, Worker egress only on failure. Racing
-      // both doubled embed fetches per request, and Uqload throttles datacenter
-      // egress by volume — the race was deepening the block it tried to dodge
-      // (direct row fell to 1/18 while a residential egress resolved in ~1s).
-      let direct = await withTimeout(resolveViaRelay(embedUrl, env), 8000, null).catch(() => null);
-      if (!direct || !direct.url) {
-        direct = await withTimeout(Promise.resolve().then(() => resolveHost(embedUrl)), 6000, null).catch(() => null);
-      }
-      if (!direct || !direct.url) console.warn('[direct] resolution failed on both egresses');
-      _directCache.set(key, { t: Date.now(), v: direct && direct.url ? direct : null });
-      if (_directCache.size > 500) _directCache.delete(_directCache.keys().next().value);
-      return direct && direct.url ? direct : null;
-    })().finally(() => _directFlights.delete(key));
-    _directFlights.set(key, flight);
-  }
-  return flight;
-}
+// Direct Uqload row: 1.2s front budget, background resolve under
+// ctx.waitUntil, success cached 10m in memory + Cache API (per-datacenter),
+// failures cool down 90-120s escalating, single-flight per embed. The
+// ordering probe no longer fetches Uqload embeds (see resolver.js), so this
+// is the only embed fetch per episode.
+const directCacheStore = {
+  async request(embedUrl) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(embedUrl)));
+    const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    return new Request('https://krtoon-direct-cache.invalid/' + hex);
+  },
+  async get(embedUrl) {
+    if (typeof caches === 'undefined' || !caches.default) return null;
+    const hit = await caches.default.match(await this.request(embedUrl));
+    if (!hit) return null;
+    const data = await hit.json();
+    if (!data || Date.now() - data.t >= 10 * 60 * 1000) return null;
+    return { url: data.url, type: data.type, referer: data.referer };
+  },
+  async put(embedUrl, direct, ttlMs) {
+    if (typeof caches === 'undefined' || !caches.default) return;
+    const body = JSON.stringify({ url: direct.url, type: direct.type, referer: direct.referer, t: Date.now() });
+    await caches.default.put(await this.request(embedUrl), new Response(body, {
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=' + Math.floor(ttlMs / 1000) },
+    }));
+  },
+};
+const directResolver = createDirectResolver({
+  resolveViaRelay, resolveHost, store: directCacheStore,
+});
 async function relayEmbedUrl(embedUrl, env) {
   const settings = relaySettings(env);
   if (!settings || !isRelayEmbedUrl(embedUrl)) return null;
@@ -2376,9 +2376,13 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           if (health === 'bad') failed.push(srv);
           const marks = qh ? ' · ' + arabicNum(qh) + 'p' : '';
           let direct = null;
-          // Reuse the ordering probe's resolved URL when it verified: zero extra
-          // embed fetches. Only resolve fresh when the probe could not.
-          try { direct = serverResolved(srv) || await resolveDirect(srv.embedUrl, env); } catch (e) { direct = null; }
+          // 1.2s front budget only: on a cache miss the Relay row leads this
+          // response while resolution finishes in the background and fills
+          // the 10m cache, so reopening (or the next episode request after
+          // warm-up) leads with the direct row without hammering Uqload.
+          try {
+            direct = serverResolved(srv) || await directResolver.resolveFront(srv.embedUrl, env, ctx);
+          } catch (e) { direct = null; }
           if (direct && direct.url && ['hls', 'mp4'].includes(direct.type)
               && isSafePublicHttpsUrl(direct.url) && !/\/taunt\/promo\//i.test(direct.url)) {
             const requestHeaders = mediaRequestHeaders(direct.referer || 'https://uqload.vc/', {
@@ -3644,11 +3648,7 @@ function healthPenalty(srv) {
 async function verifyServer(srv, ms = 9000) {
   // Hosts refuse in bursts: Mixdrop answers seven requests out of ten, so one unlucky
   // probe must not hide a working server for the next two minutes. Try twice.
-  // Uqload is the exception: it throttles datacenter egress by embed-fetch volume,
-  // and the router reuses this probe's resolved URL as the direct row, so a second
-  // probe fetch only deepens the block. One attempt; Relay is the second egress.
-  const isUqload = /uqload|strema\.top/i.test((srv.name || '') + ' ' + (srv.embedUrl || ''));
-  for (let attempt = 0; attempt < (isUqload ? 1 : 2); attempt++) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt) await new Promise((r) => setTimeout(r, 600));
     let r = null;
     try { r = await resolveHost(srv.embedUrl); } catch (e) { r = null; }
@@ -3670,6 +3670,11 @@ function probeServers(servers, slots) {
   for (const srv of servers.slice(0, slots || 3)) {
     const key = hostKeyOf(srv);
     if (!key || !/^https?:/i.test(srv.embedUrl || '')) continue;
+    // Skip the duplicate Uqload probe: the router's direct resolver is the
+    // one embed fetch for Uqload (front budget + background + cache +
+    // cooldown). Probing here too doubled embed fetches per request and
+    // deepened Uqload's datacenter-egress throttling.
+    if (/uqload|strema\.top/i.test((srv.name || '') + ' ' + (srv.embedUrl || ''))) continue;
     if (freshHealth(srv)) continue;
     let job = _pendingProbes.get(key);
     if (!job) {
@@ -3701,12 +3706,7 @@ async function orderServers(servers, opts = {}) {
       let remaining = jobs.length;
       for (const job of jobs) job.then(ok => { if (ok || --remaining === 0) resolve(); });
     });
-    // When Uqload is in the list, wait for its probe to settle (bounded): the
-    // router reuses the probe's resolved URL as the direct row, so returning
-    // early would trigger a second embed fetch from another egress and deepen
-    // Uqload's throttling of both. A fast failure still returns immediately.
-    const hasUqload = out.some(s => /uqload|strema\.top/i.test((s.name || '') + ' ' + (s.embedUrl || '')));
-    await withTimeout(firstWorking, hasUqload ? Math.max(opts.verifyBudget, 6000) : opts.verifyBudget, undefined);
+    await withTimeout(firstWorking, opts.verifyBudget, undefined);
   }
   const rank = srv => serverHealth(srv) === 'ok' ? 0 : serverHealth(srv) === 'bad' ? 2 : 1;
   return out.map((s, i) => ({ s, i, r: rank(s) }))
@@ -3928,12 +3928,7 @@ async function resolveHostInner(embedUrl, depth) {
       Accept: 'text/html,application/xhtml+xml',
     });
     const fetched = await fetchAllowed(embedUrl, { headers: pageHeaders }, 12000);
-    if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) {
-      if (!fetched.forbidden && !fetched.tooManyRedirects) {
-        try { console.warn('[resolve] embed fetch failed', { host: new URL(embedUrl).hostname, status: fetched.response.status }); } catch (e) { /* logging only */ }
-      }
-      return null;
-    }
+    if (fetched.forbidden || fetched.tooManyRedirects || !fetched.response.ok) return null;
     html = await readResponseText(fetched.response, { maxBytes: 2 * 1024 * 1024, deadline: fetched.deadline });
     effective = fetched.url;
   } catch (e) { return null; }
@@ -4502,6 +4497,119 @@ async function fetchAllowed(target, opts = {}, ms = 15000, fetchImpl = fetch, ex
 module.exports = {
   ALLOWED_TARGET_DOMAINS, isPermittedHost, isAllowedProxyUrl, isSafePublicHttpsUrl, fetchAllowed,
   readResponseText, readResponseJson, DEFAULT_BODY_MAX_BYTES,
+};
+
+  },
+  "lib/direct-resolve.js": function (module, exports, __req) {
+'use strict';
+// Direct-row resolution for Uqload embeds.
+//
+// Uqload throttles datacenter egress by embed-fetch volume, so resolving
+// synchronously inside every stream request both slowed the response and
+// deepened the block (direct row fell to 1/18 in a broad live sample).
+// Instead: the stream response waits at most FRONT_BUDGET for a direct URL,
+// the resolution itself continues in the background (ctx.waitUntil), and a
+// success is cached for 10 minutes (memory + Cache API via the injected
+// store) so the next request for the same episode leads with the direct row.
+// Failures cool down per embed, escalating 90s -> 105s -> 120s, so a blocked
+// egress is not hammered. Concurrent requests share one flight.
+
+const FRONT_BUDGET_MS = 1200;
+const DIRECT_TTL_MS = 10 * 60 * 1000;
+const COOLDOWN_BASE_MS = 90 * 1000;
+const COOLDOWN_STEP_MS = 15 * 1000;
+const COOLDOWN_MAX_MS = 120 * 1000;
+
+function validDirect(direct) {
+  return !!(direct && direct.url && ['hls', 'mp4'].includes(direct.type)
+    && !/\/taunt\/promo\//i.test(direct.url));
+}
+
+function createDirectResolver(opts = {}) {
+  const resolveViaRelay = opts.resolveViaRelay || (async () => null);
+  const resolveHost = opts.resolveHost || (async () => null);
+  const store = opts.store || null; // { get(key), put(key, direct, ttlMs) } async, best-effort
+  const now = opts.now || Date.now;
+  const frontBudgetMs = opts.frontBudgetMs ?? FRONT_BUDGET_MS;
+  const ttlMs = opts.ttlMs ?? DIRECT_TTL_MS;
+  const relayTimeoutMs = opts.relayTimeoutMs ?? 8000;
+  const hostTimeoutMs = opts.hostTimeoutMs ?? 6000;
+
+  const mem = new Map(); // key -> { t, v }
+  const flights = new Map(); // key -> Promise<direct|null> (single-flight)
+  const cooldown = new Map(); // key -> { until, fails }
+
+  const withTimeout = (promise, ms) => Promise.race([
+    Promise.resolve(promise).catch(() => null),
+    new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+  ]);
+
+  async function resolveBackground(embedUrl, env) {
+    const key = String(embedUrl || '');
+    if (!key) return null;
+    const hit = mem.get(key);
+    if (hit && now() - hit.t < ttlMs) return hit.v;
+    if (store) {
+      try {
+        const cached = await store.get(key);
+        if (validDirect(cached)) {
+          mem.set(key, { t: now(), v: cached });
+          return cached;
+        }
+      } catch (e) { /* cache is best-effort */ }
+    }
+    const cool = cooldown.get(key);
+    if (cool && now() < cool.until) return null;
+    // Sequential, Relay egress first, Worker egress only on failure. Racing
+    // both doubles embed fetches and deepens Uqload's throttling.
+    let direct = await withTimeout(
+      Promise.resolve().then(() => resolveViaRelay(embedUrl, env)), relayTimeoutMs);
+    if (!validDirect(direct)) {
+      direct = await withTimeout(
+        Promise.resolve().then(() => resolveHost(embedUrl)), hostTimeoutMs);
+    }
+    if (validDirect(direct)) {
+      cooldown.delete(key);
+      mem.set(key, { t: now(), v: direct });
+      if (mem.size > 500) mem.delete(mem.keys().next().value);
+      if (store) {
+        try { await store.put(key, direct, ttlMs); } catch (e) { /* best-effort */ }
+      }
+      return direct;
+    }
+    const fails = (cool ? cool.fails : 0) + 1;
+    const wait = Math.min(COOLDOWN_MAX_MS, COOLDOWN_BASE_MS + (fails - 1) * COOLDOWN_STEP_MS);
+    cooldown.set(key, { until: now() + wait, fails });
+    if (cooldown.size > 500) cooldown.delete(cooldown.keys().next().value);
+    return null;
+  }
+
+  function flight(embedUrl, env) {
+    const key = String(embedUrl || '');
+    let job = flights.get(key);
+    if (!job) {
+      job = resolveBackground(embedUrl, env)
+        .catch(() => null)
+        .finally(() => flights.delete(key));
+      flights.set(key, job);
+    }
+    return job;
+  }
+
+  // Wait at most the front budget; the flight keeps running in the
+  // background under ctx.waitUntil and fills the cache for next time.
+  async function resolveFront(embedUrl, env, ctx) {
+    const job = flight(embedUrl, env);
+    try { if (ctx && ctx.waitUntil) ctx.waitUntil(job); } catch (e) { /* no ctx */ }
+    return withTimeout(job, frontBudgetMs);
+  }
+
+  return { resolveFront, resolveBackground: flight, _mem: mem, _cooldown: cooldown, _flights: flights };
+}
+
+module.exports = {
+  createDirectResolver, validDirect,
+  FRONT_BUDGET_MS, DIRECT_TTL_MS, COOLDOWN_BASE_MS, COOLDOWN_MAX_MS,
 };
 
   }

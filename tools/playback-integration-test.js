@@ -95,19 +95,19 @@ test('Unmeasured post-Relay hosts have no stale static ranking; current episode 
   assert.equal(measured[0].name, 'Mixdrop', 'The current episode-level byte probe outranks the unverified source');
 });
 
-test('Uqload promo HLS is rejected even when its bytes are technically valid', async () => {
-  let mediaProbes = 0;
+test('Ordering probe skips Uqload entirely; direct resolver owns its one embed fetch', async () => {
+  let resolves = 0;
   const resolver = resolverFixture({
-    resolve: async () => ({ url: 'https://strm1.uqload.vc/taunt/promo/master.m3u8', type: 'hls' }),
-    probe: async () => { mediaProbes++; return true; },
+    resolve: async url => { resolves++; return { url: url + '/video.mp4', type: 'mp4' }; },
   });
-  const server = { name: 'Uqload', embedUrl: 'https://uqload.vc/embed-episode.html' };
+  const uqload = { name: 'Uqload', embedUrl: 'https://uqload.vc/embed-episode.html' };
+  const other = { name: 'Mixdrop', embedUrl: 'https://mixdrop.co/e/1' };
   const jobs = [];
-  await resolver.orderServers([server], { waitUntil: p => jobs.push(p) });
+  await resolver.orderServers([uqload, other], { waitUntil: p => jobs.push(p) });
   await Promise.all(jobs);
-  assert.equal(mediaProbes, 0, 'A promo playlist must be rejected before media verification');
-  assert.equal(resolver.serverHealth(server), 'bad');
-  assert.equal(resolver.serverResolved(server), null);
+  assert.equal(resolves, 1, 'Only the non-Uqload host is probed; no duplicate Uqload embed fetch');
+  assert.equal(resolver.serverHealth(uqload), 'unknown');
+  assert.equal(resolver.serverResolved(uqload), null);
 });
 
 test('Lulustream media verification sends canonical Referer and Origin to the CDN', async () => {
@@ -217,6 +217,7 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
           ? { url: uqloadResolvedUrl, type: 'hls', referer: 'https://uqload.vc/' } : null,
         mediaRequestHeaders: hosts.mediaRequestHeaders,
       };
+      if (name === './lib/direct-resolve') return require('../src/lib/direct-resolve.js');
       throw new Error(name);
     },
   });
@@ -737,6 +738,7 @@ test('Embed proxy validates HLS redirects and rewrites URIs from the final allow
         mediaRequestHeaders: hosts.mediaRequestHeaders,
       };
       if (name === './lib/async-tools') return asyncTools;
+      if (name === './lib/direct-resolve') return require('../src/lib/direct-resolve.js');
       if (name === './lib/safe-fetch') return {
         ...safeFetch,
         fetchAllowed: (target, opts, ms) => safeFetch.fetchAllowed(target, opts, ms, context.fetch),
@@ -897,4 +899,62 @@ test('Unknown IMDb id resolves by Cinemeta title to our slug', async () => {
   assert.ok(result.meta.videos.length >= 2);
   const streams = await request('/stream/series/tt9999999:1:1.json');
   assert.ok(streams.streams.length >= 1, 'stream route resolves the same unknown id');
+});
+
+const { createDirectResolver } = require('../src/lib/direct-resolve.js');
+
+test('Direct resolver: front budget returns fast, background fills 10m cache', async () => {
+  const gate = deferred();
+  let relayCalls = 0;
+  const stored = new Map();
+  const direct = createDirectResolver({
+    frontBudgetMs: 30,
+    resolveViaRelay: async () => { relayCalls++; await gate.promise; return { url: 'https://strm1.uqload.vc/v/master.m3u8', type: 'hls', referer: 'https://uqload.vc/' }; },
+    resolveHost: async () => { throw new Error('host egress must not run after relay success'); },
+    store: {
+      get: async key => stored.get(key) || null,
+      put: async (key, value) => { stored.set(key, value); },
+    },
+  });
+  const background = [];
+  const ctx = { waitUntil: p => background.push(p) };
+  const embed = 'https://uqload.vc/embed-front.html';
+  const first = await direct.resolveFront(embed, {}, ctx);
+  assert.equal(first, null, 'Front budget expires without blocking the stream response');
+  assert.equal(background.length, 1, 'Resolution continues under ctx.waitUntil');
+  // Concurrent request shares the same flight, no second embed fetch.
+  const second = await direct.resolveFront(embed, {}, ctx);
+  assert.equal(second, null);
+  assert.equal(relayCalls, 1, 'Single-flight: one embed fetch for concurrent requests');
+  gate.resolve();
+  await Promise.all(background);
+  assert.equal(stored.size, 1, 'Background success is written to the cache store');
+  const third = await direct.resolveFront(embed, {}, ctx);
+  assert.equal(third.url, 'https://strm1.uqload.vc/v/master.m3u8', 'Next request leads with cached direct');
+  assert.equal(relayCalls, 1, 'Cache hit performs no new embed fetch');
+});
+
+test('Direct resolver: failures cool down 90s escalating to 120s, promo rejected', async () => {
+  let clock = 1000000;
+  let calls = 0;
+  const direct = createDirectResolver({
+    now: () => clock,
+    resolveViaRelay: async () => { calls++; return { url: 'https://strm1.uqload.vc/taunt/promo/master.m3u8', type: 'hls' }; },
+    resolveHost: async () => { calls++; return null; },
+  });
+  const embed = 'https://uqload.vc/embed-cool.html';
+  assert.equal(await direct.resolveBackground(embed, {}), null);
+  assert.equal(calls, 2, 'Relay then host egress, sequentially');
+  clock += 60 * 1000;
+  assert.equal(await direct.resolveBackground(embed, {}), null);
+  assert.equal(calls, 2, 'Inside 90s cooldown no embed fetch happens');
+  clock += 31 * 1000; // 91s after failure
+  assert.equal(await direct.resolveBackground(embed, {}), null);
+  assert.equal(calls, 4, 'After cooldown one retry is allowed');
+  clock += 100 * 1000; // second cooldown is 105s
+  assert.equal(await direct.resolveBackground(embed, {}), null);
+  assert.equal(calls, 4, 'Escalated cooldown still blocks at 100s');
+  clock += 21 * 1000; // 121s after second failure, past the 120s cap
+  assert.equal(await direct.resolveBackground(embed, {}), null);
+  assert.equal(calls, 6, 'Retry allowed after escalated cooldown');
 });

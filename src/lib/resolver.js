@@ -155,11 +155,7 @@ function healthPenalty(srv) {
 async function verifyServer(srv, ms = 9000) {
   // Hosts refuse in bursts: Mixdrop answers seven requests out of ten, so one unlucky
   // probe must not hide a working server for the next two minutes. Try twice.
-  // Uqload is the exception: it throttles datacenter egress by embed-fetch volume,
-  // and the router reuses this probe's resolved URL as the direct row, so a second
-  // probe fetch only deepens the block. One attempt; Relay is the second egress.
-  const isUqload = /uqload|strema\.top/i.test((srv.name || '') + ' ' + (srv.embedUrl || ''));
-  for (let attempt = 0; attempt < (isUqload ? 1 : 2); attempt++) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt) await new Promise((r) => setTimeout(r, 600));
     let r = null;
     try { r = await resolveHost(srv.embedUrl); } catch (e) { r = null; }
@@ -181,6 +177,11 @@ function probeServers(servers, slots) {
   for (const srv of servers.slice(0, slots || 3)) {
     const key = hostKeyOf(srv);
     if (!key || !/^https?:/i.test(srv.embedUrl || '')) continue;
+    // Skip the duplicate Uqload probe: the router's direct resolver is the
+    // one embed fetch for Uqload (front budget + background + cache +
+    // cooldown). Probing here too doubled embed fetches per request and
+    // deepened Uqload's datacenter-egress throttling.
+    if (/uqload|strema\.top/i.test((srv.name || '') + ' ' + (srv.embedUrl || ''))) continue;
     if (freshHealth(srv)) continue;
     let job = _pendingProbes.get(key);
     if (!job) {
@@ -212,12 +213,7 @@ async function orderServers(servers, opts = {}) {
       let remaining = jobs.length;
       for (const job of jobs) job.then(ok => { if (ok || --remaining === 0) resolve(); });
     });
-    // When Uqload is in the list, wait for its probe to settle (bounded): the
-    // router reuses the probe's resolved URL as the direct row, so returning
-    // early would trigger a second embed fetch from another egress and deepen
-    // Uqload's throttling of both. A fast failure still returns immediately.
-    const hasUqload = out.some(s => /uqload|strema\.top/i.test((s.name || '') + ' ' + (s.embedUrl || '')));
-    await withTimeout(firstWorking, hasUqload ? Math.max(opts.verifyBudget, 6000) : opts.verifyBudget, undefined);
+    await withTimeout(firstWorking, opts.verifyBudget, undefined);
   }
   const rank = srv => serverHealth(srv) === 'ok' ? 0 : serverHealth(srv) === 'bad' ? 2 : 1;
   return out.map((s, i) => ({ s, i, r: rank(s) }))

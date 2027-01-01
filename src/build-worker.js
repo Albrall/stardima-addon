@@ -11,7 +11,7 @@ if (logoBytes.length < 8 || !logoBytes.subarray(0, 8).equals(Buffer.from([137, 8
   throw new Error('assets/addon-logo.png is not a valid PNG');
 }
 const logoBase64 = logoBytes.toString('base64');
-const FILES = ['worker-router.js', 'lib/stardima.js', 'lib/resolver.js', 'lib/hosts.js', 'lib/unpacker.js', 'lib/media-probe.js', 'lib/async-tools.js', 'lib/safe-fetch.js'];
+const FILES = ['worker-router.js', 'lib/stardima.js', 'lib/resolver.js', 'lib/hosts.js', 'lib/unpacker.js', 'lib/media-probe.js', 'lib/async-tools.js', 'lib/safe-fetch.js', 'lib/direct-resolve.js'];
 
 function idOf(fromId, req) {
   const dir = path.dirname(fromId);
