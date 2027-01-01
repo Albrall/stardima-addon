@@ -1,5 +1,5 @@
 const { mapLimit } = require('./async-tools');
-const { readResponseText, readResponseJson } = require('./safe-fetch');
+const { fetchAllowed, isAllowedProxyUrl, isSafePublicHttpsUrl, readResponseText } = require('./safe-fetch');
 // Stardima site client: catalog scraping, show meta, seasons, episodes,
 // and episode stream-link lookup. All endpoints reverse-engineered from the
 // site's own frontend (Laravel + Inertia).
@@ -29,9 +29,9 @@ function htmlHeaders(referer) {
   };
 }
 function ajaxHeaders(referer) {
-  return {
+  const headers = {
     'User-Agent': UA,
-    'Accept': 'application/json, text/javascript, */*; q=0.01',
+    'Accept': 'application/json, text/html, text/javascript, */*; q=0.01',
     'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
     'X-Requested-With': 'XMLHttpRequest',
     'Sec-Ch-Ua': '"Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"',
@@ -42,44 +42,226 @@ function ajaxHeaders(referer) {
     'Sec-Fetch-Site': 'same-origin',
     'Referer': referer || BASE + '/',
   };
+  if (_inertiaVersion) {
+    headers['X-Inertia'] = 'true';
+    headers['X-Inertia-Version'] = _inertiaVersion;
+  }
+  return headers;
 }
 
 // If a cloud host's IP is blocked by Stardima/Cloudflare (403), automatically
 // fall back to the user's Cloudflare Worker relay (clean CF edge IP). This makes
 // the addon work on Render etc. with NO environment configuration.
 const WORKER_FALLBACK = (process.env.STARDIMA_RELAY || 'https://stardima-proxy.ingots-18joist.workers.dev').replace(/\/+$/, '');
+let _inertiaVersion = '';
+const _slugAliases = new Map();
 
 async function smartFetch(path, headers, signal) {
-  const requestSignal = () => signal ? AbortSignal.any([signal, AbortSignal.timeout(7000)]) : AbortSignal.timeout(7000);
-  // Accept both relative paths and absolute URLs — callers pass `${BASE}/...`
-  // in a few places, and blindly prepending BASE produced a doubled URL that
-  // failed silently (new-arrivals merge, health check).
-  const target = /^https?:\/\//i.test(path) ? path : BASE + path;
-  const rel = target.startsWith(BASE) ? target.slice(BASE.length) : path;
-  let res;
-  try { res = await fetch(target, { headers, signal: requestSignal() }); }
-  catch (e) { res = null; }
-  if (res && res.ok) return res;
+  let target;
+  try {
+    target = new URL(path, BASE);
+    if (target.origin !== new URL(BASE).origin || !isAllowedProxyUrl(target.href)) {
+      throw new Error('source URL is not allowed');
+    }
+  } catch (e) {
+    throw new Error('invalid source URL');
+  }
+  const rel = target.pathname + target.search;
+  let result;
+  try {
+    result = await fetchAllowed(target.href, { headers, signal }, 7000);
+  } catch (e) { result = null; }
+  const res = result && !result.forbidden && !result.tooManyRedirects ? result.response : null;
+  if (res && res.ok) {
+    Object.defineProperty(res, '_sourceUrl', { value: result.url || target.href, configurable: true });
+    return res;
+  }
   const blocked = !res || res.status === 403 || res.status === 429 || res.status === 503;
-  if (blocked && WORKER_FALLBACK && !signal?.aborted) {
+  let fallbackHost = '';
+  try {
+    const fallback = new URL(WORKER_FALLBACK);
+    if (isSafePublicHttpsUrl(fallback.href)) fallbackHost = fallback.hostname;
+  } catch (e) { /* no configured fallback */ }
+  if (blocked && fallbackHost && !signal?.aborted) {
     try {
-      const r2 = await fetch(WORKER_FALLBACK + rel, { headers, signal: requestSignal() });
-      if (r2.ok) return r2;
-    } catch (e) { /* fall through to original error */ }
+      const fallback = await fetchAllowed(WORKER_FALLBACK + rel, { headers, signal }, 7000, fetch, [], [fallbackHost]);
+      if (!fallback.forbidden && !fallback.tooManyRedirects && fallback.response.ok) {
+        Object.defineProperty(fallback.response, '_sourceUrl', { value: fallback.url, configurable: true });
+        return fallback.response;
+      }
+    } catch (e) { /* preserve the source response error */ }
   }
   if (!res) throw new Error('network error for ' + target);
   return res;
 }
 
 async function getJson(path, referer, signal) {
-  const res = await smartFetch(path, ajaxHeaders(referer), signal);
-  if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + path);
-  return readResponseJson(res, { maxBytes: 2 * 1024 * 1024, timeoutMs: 7000 });
+  let res = await smartFetch(path, ajaxHeaders(referer), signal);
+  if (res.status === 409 && res.headers.get('x-inertia-location')) {
+    await res.body?.cancel().catch(() => {});
+    _inertiaVersion = '';
+    res = await smartFetch(path, ajaxHeaders(referer), signal);
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error('HTTP ' + res.status + ' for ' + path);
+  }
+  const text = await readResponseText(res, { maxBytes: 2 * 1024 * 1024, timeoutMs: 7000 });
+  let json;
+  try { json = JSON.parse(text); } catch (e) { /* HTML/Inertia response */ }
+  if (json && typeof json === 'object' && json.props && typeof json.props === 'object') {
+    if (typeof json.version === 'string') _inertiaVersion = json.version;
+    return { ...json.props, __inertia: json, __sourceUrl: res._sourceUrl || '' };
+  }
+  if (json !== undefined) return json;
+  const page = parseInertiaPage(text);
+  if (page) {
+    if (typeof page.version === 'string') _inertiaVersion = page.version;
+    return { ...page.props, __inertia: page, __html: text, __sourceUrl: res._sourceUrl || '' };
+  }
+  return { __html: text, __sourceUrl: res._sourceUrl || '' };
+}
+async function getHtmlPage(path, referer, signal) {
+  const res = await smartFetch(path, htmlHeaders(referer), signal);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error('HTTP ' + res.status + ' for ' + path);
+  }
+  return {
+    html: await readResponseText(res, { maxBytes: 2 * 1024 * 1024, timeoutMs: 7000 }),
+    url: res._sourceUrl || path,
+  };
 }
 async function getHtml(path, referer, signal) {
-  const res = await smartFetch(path, htmlHeaders(referer), signal);
-  if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + path);
-  return readResponseText(res, { maxBytes: 2 * 1024 * 1024, timeoutMs: 7000 });
+  return (await getHtmlPage(path, referer, signal)).html;
+}
+
+function parseInertiaPage(html) {
+  const match = String(html || '').match(/\bdata-page\s*=\s*(["'])([\s\S]*?)\1/i);
+  if (!match) return null;
+  try {
+    const page = JSON.parse(decodeEntities(match[2]));
+    return page && typeof page === 'object' && page.props && typeof page.props === 'object' ? page : null;
+  } catch (e) { return null; }
+}
+
+function listingRows(data) {
+  let rows = Array.isArray(data && data.videos) ? data.videos : null;
+  const props = data && data.__inertia && data.__inertia.props;
+  if (!rows && props) rows = propArray(props, ['videos', 'items', 'results', 'data']);
+  if (!rows && data && data.__html) {
+    rows = scrapeCards(data.__html).map(card => ({
+      id: card.slug, title: card.title, url: `/${card.type === 'movie' ? 'movie' : 'tvshow'}/${card.slug}`,
+      poster_url: card.poster,
+    }));
+  }
+  return (rows || []).map(row => {
+    if (!row) return null;
+    const path = row.url || row.href || row.path;
+    if (path) return { ...row, url: path };
+    const slug = row.slug || row.hash || row.hashid;
+    if (!slug) return row;
+    const movie = row.type === 'movie' || row.is_series === false;
+    return { ...row, url: `/${movie ? 'movie' : 'tvshow'}/${slug}` };
+  }).filter(Boolean);
+}
+
+function listingLastPage(data, html = '') {
+  const pagination = propRecord(data && data.__inertia && data.__inertia.props,
+    item => !!(item.last_page || item.lastPage));
+  const candidates = [
+    data && data.pagination && data.pagination.last_page,
+    data && data.last_page,
+    pagination && (pagination.last_page || pagination.lastPage),
+  ];
+  for (const value of candidates) {
+    const n = Number(value);
+    if (Number.isSafeInteger(n) && n > 0) return n;
+  }
+  const content = String(html || (data && data.__html) || '');
+  const pages = [...content.matchAll(/[?&]page=(\d+)/gi)].map(m => Number(m[1]));
+  const labels = [...content.matchAll(/(?:صفحة|page)\s*\d+\s*(?:من|of)\s*(\d+)/gi)].map(m => Number(m[1]));
+  return Math.max(1, ...pages, ...labels);
+}
+
+const KNOWN_SLUG_ALIASES = new Map([['6b1d761cd81c5', '6b3122883f31d']]);
+function slugFromPageUrl(value) {
+  try {
+    const match = new URL(value, BASE).pathname.match(/\/tvshow\/([a-z0-9-]+)/i);
+    return match ? match[1] : null;
+  } catch (e) { return null; }
+}
+function propRecord(value, predicate, depth = 0, seen = new Set()) {
+  if (!value || typeof value !== 'object' || depth > 8 || seen.has(value)) return null;
+  seen.add(value);
+  if (!Array.isArray(value) && predicate(value)) return value;
+  const values = Array.isArray(value) ? value : Object.values(value);
+  for (const child of values) {
+    const result = propRecord(child, predicate, depth + 1, seen);
+    if (result) return result;
+  }
+  return null;
+}
+function propArray(value, keys, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 8) return null;
+  if (!Array.isArray(value)) {
+    for (const key of keys) {
+      if (Array.isArray(value[key]) && value[key].length) return value[key];
+    }
+    for (const child of Object.values(value)) {
+      const result = propArray(child, keys, depth + 1);
+      if (result) return result;
+    }
+  } else {
+    for (const child of value) {
+      const result = propArray(child, keys, depth + 1);
+      if (result) return result;
+    }
+  }
+  return null;
+}
+function episodeRows(data, slug) {
+  let rows = Array.isArray(data && data.episodes) ? data.episodes : null;
+  if (!rows && data && data.__inertia) {
+    rows = propArray(data.__inertia.props, ['episodes', 'videos', 'items', 'data']);
+  }
+  if (rows && rows.length) {
+    return rows.map((row, index) => {
+      const id = row && (row.id ?? row.episode_id ?? row.video_id);
+      if (id == null) return null;
+      const rawNumber = row.episode_number ?? row.episodeNumber ?? row.episode ?? row.number ?? row.order;
+      const number = Number(String(rawNumber ?? '').replace(/[٠-٩۰-۹]/g, d =>
+        String(d.codePointAt(0) - (d >= '۰' ? 0x06f0 : 0x0660))));
+      return {
+        ...row, id: String(id),
+        title: decodeEntities(row.title || row.name || ''),
+        episode_number: Number.isSafeInteger(number) && number > 0 ? number : null,
+      };
+    }).filter(Boolean);
+  }
+  const html = String(data && data.__html || '');
+  const out = [];
+  const anchorRe = /<a\b[^>]*href=["'][^"']*\/tvshow\/[a-z0-9-]+\/play\/(\d+)[^"']*["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let match;
+  while ((match = anchorRe.exec(html))) {
+    const title = decodeEntities(match[2].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim());
+    const digits = title.replace(/[٠-٩۰-۹]/g, d =>
+      String(d.codePointAt(0) - (d >= '۰' ? 0x06f0 : 0x0660)));
+    const numberMatch = digits.match(/(?:الحلقة|episode|ep\.?)\s*[-:#]?\s*(\d+)/i)
+      || digits.match(/(?:^|\s)(\d{1,4})(?:\s|$)/);
+    out.push({
+      id: match[1], title, episode_number: numberMatch ? Number(numberMatch[1]) : null, slug,
+    });
+  }
+  return out;
+}
+
+function normalizeSourceUrl(value) {
+  if (!value || typeof value !== 'string') return null;
+  try {
+    const url = new URL(value, BASE);
+    return isAllowedProxyUrl(url.href) ? url.href : null;
+  } catch (e) { return null; }
 }
 
 function decodeEntities(s) {
@@ -133,8 +315,9 @@ function scrapeCards(html) {
 // { pagination:{last_page}, videos:[...] } with 15 items per page. We serve any
 // [skip, skip+limit) window lazily and cache each upstream page.
 const LIST_ENDPOINT = { series: '/mosalsalat', movie: '/aflam' };
-const PAGE_SIZE = 15;
+const DEFAULT_PAGE_SIZE = 15;
 const _pageCache = new Map();
+const _pageSize = new Map();
 const PAGE_TTL = 6 * 60 * 60 * 1000;
 
 // Tiered freshness: new releases land on the first pages, so those refresh
@@ -159,8 +342,10 @@ async function fetchPage(ep, p) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const data = await getJson(ep + '?page=' + p, BASE + ep);
-      vids = (data && data.videos) || [];
-      if (data && data.pagination && data.pagination.last_page) _lastPage.set(ep, data.pagination.last_page);
+      vids = listingRows(data);
+      const lastPage = listingLastPage(data);
+      if (lastPage > 1) _lastPage.set(ep, lastPage);
+      if (p === 1 && vids.length) _pageSize.set(ep, vids.length);
       if (vids.length) { pageCacheSet(ep, p, vids); return vids; }
     } catch (e) { /* retry */ }
     await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
@@ -258,13 +443,15 @@ async function getCatalog({ search, type, skip, limit } = {}) {
   const ep = LIST_ENDPOINT[t];
   skip = parseInt(skip || 0, 10) || 0;
   limit = parseInt(limit || 50, 10) || 50;
+  await fetchPage(ep, 1);
+  const pageSize = _pageSize.get(ep) || DEFAULT_PAGE_SIZE;
   if (limit >= 1000) {
     const all = await getFull(ep, t);
     return all.slice(skip, skip + limit);
   }
-  const firstPage = Math.floor(skip / PAGE_SIZE) + 1;
-  const lastPage = Math.floor((skip + limit - 1) / PAGE_SIZE) + 1;
-  const startGlobal = (firstPage - 1) * PAGE_SIZE;
+  const firstPage = Math.floor(skip / pageSize) + 1;
+  const lastPage = Math.floor((skip + limit - 1) / pageSize) + 1;
+  const startGlobal = (firstPage - 1) * pageSize;
   const pageNos = [];
   for (let p = firstPage; p <= lastPage; p++) pageNos.push(p);
   const results = await Promise.all(pageNos.map(async (p) => {
@@ -272,8 +459,10 @@ async function getCatalog({ search, type, skip, limit } = {}) {
     if (!vids) {
       try {
         const data = await getJson(ep + '?page=' + p, BASE + ep);
-        vids = (data && data.videos) || [];
-        pageCacheSet(ep, p, vids);
+        vids = listingRows(data);
+        const last = listingLastPage(data);
+        if (last > 1) _lastPage.set(ep, last);
+        if (vids.length) pageCacheSet(ep, p, vids);
       } catch (e) { vids = []; }
     }
     return vids;
@@ -289,12 +478,12 @@ async function searchCatalog(query, signal) {
   // The search endpoint is paginated (per_page ~12); query the newest pages for recent
   // additions without firing up to 10 sequential HTTP requests that stall TV clients.
   const first = await getJson('/search?query=' + q, undefined, signal);
-  const lastPage = Math.min(((first && first.pagination && first.pagination.last_page) || 1), 2);
-  let vids = ((first && first.videos) || []).slice();
+  const lastPage = Math.min(listingLastPage(first), 2);
+  let vids = listingRows(first).slice();
   for (let p = 2; p <= lastPage; p++) {
     try {
       const j = await getJson('/search?query=' + q + '&page=' + p, undefined, signal);
-      const more = (j && j.videos) || [];
+      const more = listingRows(j);
       if (!more.length) break;
       vids = vids.concat(more);
     } catch (e) { break; }
@@ -326,20 +515,39 @@ async function searchCatalog(query, signal) {
 // show page -> title/desc/poster + first episode play link
 // player page -> season ids -> /series/season/{id} -> episodes
 async function getSeriesMeta(slug, { signal, strict = false } = {}) {
-  const showHtml = await getHtml('/tvshow/' + slug, undefined, signal);
+  const requestedSlug = String(slug || '');
+  slug = _slugAliases.get(requestedSlug) || KNOWN_SLUG_ALIASES.get(requestedSlug) || requestedSlug;
+  const showPage = await getHtmlPage('/tvshow/' + encodeURIComponent(slug), undefined, signal);
+  const showHtml = showPage.html;
+  const canonicalHref = (showHtml.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)/i) || [])[1];
+  const canonicalSlug = slugFromPageUrl(canonicalHref) || slugFromPageUrl(showPage.url);
+  if (canonicalSlug && canonicalSlug !== requestedSlug) _slugAliases.set(requestedSlug, canonicalSlug);
+  if (canonicalSlug) slug = canonicalSlug;
+  const showPageData = parseInertiaPage(showHtml);
+  if (showPageData && typeof showPageData.version === 'string') _inertiaVersion = showPageData.version;
+  const showProps = showPageData && showPageData.props;
   if (!metaContent(showHtml, 'og:title') && !/<title[^>]*>[^<]+<\/title>/i.test(showHtml)) {
-    throw new Error('invalid source metadata page');
+    if (!showProps) throw new Error('invalid source metadata page');
   }
-  const title = metaContent(showHtml, 'og:title') || decodeEntities((showHtml.match(/<title>([^<]*)<\/title>/) || [])[1] || '') || slug;
-  const description = metaContent(showHtml, 'og:description') || metaContent(showHtml, 'description') || '';
-  let poster = metaContent(showHtml, 'og:image');
+  const showRecord = propRecord(showProps, item => !!(item.title || item.name)
+    && (item.slug || item.url || item.seasons || item.episodes || item.videos));
+  const title = metaContent(showHtml, 'og:title')
+    || decodeEntities((showHtml.match(/<title>([^<]*)<\/title>/) || [])[1] || '')
+    || decodeEntities(showRecord && (showRecord.title || showRecord.name) || '')
+    || requestedSlug;
+  const description = metaContent(showHtml, 'og:description') || metaContent(showHtml, 'description')
+    || decodeEntities(showRecord && (showRecord.description || showRecord.overview) || '');
+  let poster = metaContent(showHtml, 'og:image') || (showRecord && (showRecord.poster_url || showRecord.poster || showRecord.image)) || null;
   // first episode player link
   const playLink = showHtml.match(/\/tvshow\/[a-z0-9-]+\/play\/(\d+)/i);
-  const firstEpId = playLink ? playLink[1] : null;
+  const showEpisodes = propArray(showProps, ['episodes', 'videos', 'episodeList']);
+  const firstEpId = (playLink && playLink[1])
+    || (showEpisodes && showEpisodes[0] && (showEpisodes[0].id || showEpisodes[0].episode_id))
+    || null;
   if (strict && !firstEpId) throw new Error('series metadata page has no first episode link');
 
   const meta = {
-    id: 'series:' + slug,
+    id: 'series:' + requestedSlug,
     type: 'series',
     name: title.split('|')[0].trim(),
     poster,
@@ -352,12 +560,43 @@ async function getSeriesMeta(slug, { signal, strict = false } = {}) {
   if (!firstEpId) return meta;
 
   // player page holds the season dropdown
-  const playerHtml = await getHtml('/tvshow/' + slug + '/play/' + firstEpId, BASE + '/tvshow/' + slug, signal);
+  const playerPage = await getHtmlPage('/tvshow/' + encodeURIComponent(slug) + '/play/' + encodeURIComponent(firstEpId),
+    BASE + '/tvshow/' + slug, signal);
+  const playerHtml = playerPage.html;
+  const playerData = parseInertiaPage(playerHtml);
+  if (playerData && typeof playerData.version === 'string') _inertiaVersion = playerData.version;
+  const playerProps = playerData && playerData.props;
   const seasons = [];
-  const seasonRe = /data-season-id="(\d+)"[^>]*data-season-number="([^"]*)"/gi;
-  let sm;
-  while ((sm = seasonRe.exec(playerHtml)) !== null) {
-    seasons.push({ id: sm[1], label: decodeEntities(sm[2]) });
+  const seasonTags = playerHtml.match(/<[^>]*\bdata-season-id\s*=\s*(?:"[^"]*"|'[^']*')[^>]*>/gi) || [];
+  for (const tag of seasonTags) {
+    const id = tag.match(/\bdata-season-id\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const label = tag.match(/\bdata-season-number\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const seasonId = id && (id[1] || id[2]);
+    if (seasonId) seasons.push({ id: seasonId, label: decodeEntities(label && (label[1] || label[2]) || '') });
+  }
+  if (!seasons.length) {
+    const seasonRows = propArray(playerProps, ['seasons', 'parts', 'seasonList']);
+    for (const season of seasonRows || []) {
+      const id = season && (season.id || season.season_id);
+      if (id == null) continue;
+      seasons.push({
+        id: String(id),
+        label: decodeEntities(season.season_number ?? season.number ?? season.name ?? season.title ?? ''),
+      });
+    }
+  }
+  if (!seasons.length) {
+    const directEpisodes = episodeRows({ __inertia: playerData, __html: playerHtml }, slug);
+    if (directEpisodes.length) {
+      meta.videos = directEpisodes.map(ep => ({
+        id: 'series:' + slug + ':' + ep.id,
+        title: ep.title || ('الحلقة ' + (ep.episode_number || '')),
+        season: 1, seasonExplicit: false, episode: ep.episode_number,
+        episodeId: ep.id, slug,
+      }));
+      meta.slug = slug;
+      return meta;
+    }
   }
   // de-dupe, keep order
   const uniq = []; const sSeen = new Set();
@@ -368,12 +607,12 @@ async function getSeriesMeta(slug, { signal, strict = false } = {}) {
   // Fetch seasons in bounded parallel batches, retaining the source's order.
   const seasonVideos = await mapLimit(uniq, 4, async (s, index) => {
     let epData;
-    try { epData = await getJson('/series/season/' + s.id + '?X-Requested-With=XMLHttpRequest', BASE + '/tvshow/' + slug + '/play/' + firstEpId, signal); }
+    try { epData = await getJson('/series/season/' + encodeURIComponent(s.id), BASE + '/tvshow/' + slug + '/play/' + firstEpId, signal); }
     catch (e) { if (signal?.aborted || strict) throw e; return []; }
-    if (strict && (!epData || !Array.isArray(epData.episodes) || !epData.episodes.length)) {
+    const eps = episodeRows(epData, slug);
+    if (strict && !eps.length) {
       throw new Error('series season ' + s.id + ' has no episode list');
     }
-    const eps = (epData && Array.isArray(epData.episodes) && epData.episodes) || [];
     const normalizedSeasonLabel = String(s.label || '').replace(/[٠-٩۰-۹]/g, d =>
       String(d.codePointAt(0) - (d >= '۰' ? 0x06f0 : 0x0660)));
     const numMatch = normalizedSeasonLabel.match(/(\d+)/);
@@ -385,10 +624,11 @@ async function getSeriesMeta(slug, { signal, strict = false } = {}) {
     return eps.map(ep => ({
       id: 'series:' + slug + ':' + ep.id,
       title: decodeEntities(ep.title || ('الحلقة ' + ep.episode_number)),
-      season: sNum, seasonExplicit, episode: ep.episode_number, episodeId: ep.id, slug,
+      season: sNum, seasonExplicit, episode: ep.episode_number, episodeId: String(ep.id), slug,
     }));
   });
   meta.videos = seasonVideos.flat();
+  meta.slug = slug;
   return meta;
 }
 
@@ -418,16 +658,28 @@ async function getMovieMeta(slug) {
 // ---- EPISODE -> stream link ----
 // Returns { watch_url, download_url, can_watch, reason, series, season }
 async function getEpisodeLink(episodeId) {
-  const data = await getJson('/series/episode/' + episodeId, BASE + '/');
-  const ep = data.episode || {};
+  const data = await getJson('/series/episode/' + encodeURIComponent(episodeId), BASE + '/');
+  const props = data && data.__inertia && data.__inertia.props;
+  const ep = propRecord(props || data, item =>
+    !!(item.watch_url || item.watchUrl || item.embed_url || item.embedUrl))
+    || (data && data.episode)
+    || propRecord(props || data, item => !!(item.download_url || item.downloadUrl))
+    || {};
+  const html = String(data && data.__html || '');
+  const embeddedWatch = html.match(/https?:\\?\/\\?\/v\d+\.hyperwatching\.com\\?\/watch\\?\/[a-z0-9_-]+/i)
+    || html.match(/https?:\/\/v\d+\.hyperwatching\.com\/watch\/[a-z0-9_-]+/i);
+  const rawWatch = ep.watch_url || ep.watchUrl || ep.embed_url || ep.embedUrl
+    || (embeddedWatch && embeddedWatch[0]);
+  const watchUrl = normalizeSourceUrl(rawWatch);
+  const rawDownload = ep.download_url || ep.downloadUrl;
   return {
-    watch_url: ep.watch_url || null,
-    download_url: ep.download_url || null,
+    watch_url: watchUrl,
+    download_url: normalizeSourceUrl(rawDownload),
     can_watch: ep.can_watch !== false,
     reason: ep.reason || null,
-    title: decodeEntities(ep.title || ''),
-    series: data.series || {},
-    season: data.season || {},
+    title: decodeEntities(ep.title || ep.name || metaContent(html, 'og:title') || ''),
+    series: data.series || (props && props.series) || {},
+    season: data.season || (props && props.season) || {},
   };
 }
 
