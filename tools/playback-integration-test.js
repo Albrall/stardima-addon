@@ -149,7 +149,7 @@ test('Hyperwatching discovery is concurrent, stable and skips pending uploads', 
 function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, serverName = 'test', serverHealthValue = 'ok',
   uqloadResolvedUrl = 'https://strm2.uqload.vc/hls2/episode/master.m3u8?token=fixture',
   dimaEligible = true, dimaEpisodes = [1, 2], omitSeason = false, seasonValue = 1,
-  seasonExplicit = true, omitEpisode = false } = {}) {
+  seasonExplicit = true, omitEpisode = false, failMetaSlugs = [], searchResults = [], cinemetaName = null } = {}) {
   let metaCalls = 0, serverCalls = 0, active = 0, peak = 0;
   const family = { sec: 'series', members: [{ slug: 'show', label: 'مدبلج' }, { slug: 'copy', label: 'نسخة أخرى' }] };
   const index = {
@@ -165,14 +165,21 @@ function routerFixture({ status = 'ok', emptyFirst = false, noFamily = false, se
   const context = vm.createContext({
     module: { exports: {} }, Date, URL, Request, Response, Headers, AbortSignal, AbortController,
     structuredClone, setTimeout, clearTimeout, TextEncoder, TextDecoder, btoa, atob, crypto: globalThis.crypto, console,
+    fetch: async (url) => String(url).includes('cinemeta-live')
+      ? new Response(JSON.stringify(cinemetaName ? { meta: { name: cinemetaName } } : {}), { headers: { 'content-type': 'application/json' } })
+      : new Response('{}', { headers: { 'content-type': 'application/json' } }),
     require(name) {
       if (name === './lib/async-tools') return asyncTools;
       if (name === './lib/safe-fetch') return {
         ...safeFetch,
         fetchAllowed: (target, opts, ms) => safeFetch.fetchAllowed(target, opts, ms, context.fetch || globalThis.fetch),
       };
-      if (name === './lib/stardima') return { ...stardima, BASE: 'https://source.example', getJson: async () => ({ videos: [] }), getSeriesMeta: async slug => {
+      if (name === './lib/stardima') return { ...stardima, BASE: 'https://source.example', getJson: async () => ({ videos: [] }),
+        searchCatalog: async () => searchResults,
+        getMovieMeta: async slug => { if (failMetaSlugs.includes(slug)) throw new Error('gone'); return { name: 'فيلم الاختبار', type: 'movie', slug }; },
+        getSeriesMeta: async slug => {
         metaCalls++; await delay(5);
+        if (failMetaSlugs.includes(slug)) throw new Error('gone');
         if (emptyFirst && metaCalls === 1) return { name: 'مسلسل الاختبار', videos: [] };
         return { name: 'مسلسل الاختبار', type: 'series', videos: [1, 2].map(n => ({
           id: 'series:' + slug + ':' + (100 + n), episodeId: String(100 + n),
@@ -387,7 +394,7 @@ test('Unverified Uqload offers a header-bearing direct URL before its external f
   }
 });
 
-test('Configured Uqload Relay is exposed even when edge health is good, with an independent Cloudflare-only fallback', async () => {
+test('Configured Uqload Relay is exposed even when edge health is good, without the broken Cloudflare-only row', async () => {
   const { request } = routerFixture({ serverName: 'Uqload', serverHealthValue: 'ok' });
   const secret = 'healthy-edge-relay-secret-with-more-than-32-bytes';
   const result = await request('/stream/series/stardima:show:101.json', {
@@ -403,7 +410,7 @@ test('Configured Uqload Relay is exposed even when edge health is good, with an 
       && url.searchParams.get('cf') === '1';
   });
   assert.equal(relayRows.length, 2, 'The signed Relay path is independent of the Worker probe result');
-  assert.equal(cloudRows.length, 2, 'Keep a Cloudflare-only fallback that does not redirect back to Relay');
+  assert.equal(cloudRows.length, 0, 'Cloudflare-edge Uqload 404s in production; Relay replaces that row');
   for (const stream of relayRows) {
     const claims = JSON.parse(Buffer.from(new URL(stream.url).searchParams.get('t').split('.')[0], 'base64url').toString());
     assert.equal(claims.kind, 'relay-embed');
@@ -868,4 +875,26 @@ chunk.ts
       assert.equal(headerValue(call.headers, 'origin'), 'https://lulustream.com');
     }
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Meta falls back to upstream search when the catalog slug died', async () => {
+  const { request } = routerFixture({
+    failMetaSlugs: ['show'],
+    searchResults: [{ type: 'series', slug: 'copy', title: 'مسلسل الاختبار' }],
+  });
+  const result = await request('/meta/series/stardima:show.json');
+  assert.equal(result.meta.name, 'مسلسل الاختبار');
+  assert.ok(result.meta.videos.length >= 2, 'episodes come from the current slug');
+});
+
+test('Unknown IMDb id resolves by Cinemeta title to our slug', async () => {
+  const { request } = routerFixture({
+    cinemetaName: 'مسلسل الاختبار',
+    searchResults: [],
+  });
+  const result = await request('/meta/series/tt9999999.json');
+  assert.equal(result.meta.id, 'tt9999999');
+  assert.ok(result.meta.videos.length >= 2);
+  const streams = await request('/stream/series/tt9999999:1:1.json');
+  assert.ok(streams.streams.length >= 1, 'stream route resolves the same unknown id');
 });
