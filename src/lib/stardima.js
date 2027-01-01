@@ -220,24 +220,64 @@ function propArray(value, keys, depth = 0) {
   }
   return null;
 }
+function cleanEpisodeTitle(title, number) {
+  let clean = decodeEntities(String(title || '')).replace(/\s+/g, ' ').trim();
+  // The redesigned player page repeats the number around the label
+  // ("2 الحلقة 2 الحلقة 2") and its language switcher leaks in as the first
+  // episode's title ("Go to English"). Neither is an episode name.
+  if (/^(go to|switch to)\s+(english|arabic|العربية|الانجليزية|الإنجليزية)$/i.test(clean)
+      || /^(english|arabic|العربية)$/i.test(clean)) clean = '';
+  const repeated = clean.match(/^(?:\d+\s+)?الحلقة\s*(\d+)(?:\s+الحلقة\s*\1)+$/);
+  if (repeated) clean = 'الحلقة ' + repeated[1];
+  if (!clean && number) clean = 'الحلقة ' + number;
+  return clean;
+}
+function normalizeEpisodeRows(rows) {
+  const seen = new Set();
+  const out = [];
+  for (const row of rows || []) {
+    if (!row || row.id == null || seen.has(String(row.id))) continue;
+    seen.add(String(row.id));
+    out.push({ ...row, id: String(row.id) });
+  }
+  // Fill a missing number from listing order only when it cannot collide with
+  // a number the source actually gave (first row unnumbered, second is 2, …).
+  // A null episode breaks Nuvio ordering, binge matching and SxxExx filenames.
+  const used = new Set(out.map(row => row.episode_number).filter(n => Number.isSafeInteger(n) && n > 0));
+  out.forEach((row, index) => {
+    if (!(Number.isSafeInteger(row.episode_number) && row.episode_number > 0)) {
+      const inferred = index + 1;
+      row.episode_number = used.has(inferred) ? null : inferred;
+      if (row.episode_number) used.add(inferred);
+    }
+    row.title = cleanEpisodeTitle(row.title, row.episode_number);
+  });
+  return out;
+}
 function episodeRows(data, slug) {
   let rows = Array.isArray(data && data.episodes) ? data.episodes : null;
   if (!rows && data && data.__inertia) {
     rows = propArray(data.__inertia.props, ['episodes', 'videos', 'items', 'data']);
   }
   if (rows && rows.length) {
-    return rows.map((row, index) => {
+    return normalizeEpisodeRows(rows.map((row) => {
       const id = row && (row.id ?? row.episode_id ?? row.video_id);
       if (id == null) return null;
       const rawNumber = row.episode_number ?? row.episodeNumber ?? row.episode ?? row.number ?? row.order;
       const number = Number(String(rawNumber ?? '').replace(/[٠-٩۰-۹]/g, d =>
         String(d.codePointAt(0) - (d >= '۰' ? 0x06f0 : 0x0660))));
+      let title = decodeEntities(row.title || row.name || '');
+      if (!(Number.isSafeInteger(number) && number > 0)) {
+        const fromTitle = title.replace(/[٠-٩۰-۹]/g, d =>
+          String(d.codePointAt(0) - (d >= '۰' ? 0x06f0 : 0x0660)))
+          .match(/(?:الحلقة|episode|ep\.?)\s*[-:#]?\s*(\d+)/i);
+        if (fromTitle) return { ...row, id: String(id), title, episode_number: Number(fromTitle[1]) };
+      }
       return {
-        ...row, id: String(id),
-        title: decodeEntities(row.title || row.name || ''),
+        ...row, id: String(id), title,
         episode_number: Number.isSafeInteger(number) && number > 0 ? number : null,
       };
-    }).filter(Boolean);
+    }).filter(Boolean));
   }
   const html = String(data && data.__html || '');
   const out = [];
@@ -253,7 +293,7 @@ function episodeRows(data, slug) {
       id: match[1], title, episode_number: numberMatch ? Number(numberMatch[1]) : null, slug,
     });
   }
-  return out;
+  return normalizeEpisodeRows(out);
 }
 
 function normalizeSourceUrl(value) {
@@ -285,29 +325,52 @@ const CATALOG_PAGES = ['/', '/mosalsalat', '/aflam', '/newrelases'];
 function stripTags(s) { return (s || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim(); }
 
 function scrapeCards(html) {
-  const out = [];
-  const anchorRe = /<a[^>]*href="[^"]*?\/(tvshow|movie)\/([a-z0-9-]+)(?:\/play\/\d+)?"[^>]*>/gi;
+  const byKey = new Map();
+  const anchorRe = /<a\b([^>]*)href=["'][^"']*?\/(tvshow|movie)\/([a-z0-9-]+)(?:\/play\/\d+)?["']([^>]*)>([\s\S]*?)<\/a>/gi;
   let m;
   while ((m = anchorRe.exec(html)) !== null) {
-    const type = m[1].toLowerCase() === 'movie' ? 'movie' : 'series';
-    const slug = m[2];
+    const attrs = (m[1] || '') + ' ' + (m[4] || '');
+    const inner = m[5] || '';
+    const type = m[2].toLowerCase() === 'movie' ? 'movie' : 'series';
+    const slug = m[3];
     const before = html.slice(Math.max(0, m.index - 800), m.index);
     const after = html.slice(m.index, m.index + 900);
-    const alts = [...before.matchAll(/alt="Poster for ([^"]*)"/gi)];
-    const imgs = [...before.matchAll(/<img[^>]*src="([^"]+)"/gi)];
-    let title = alts.length ? decodeEntities(alts[alts.length - 1][1]) : '';
-    const poster = imgs.length ? imgs[imgs.length - 1][1] : null;
+    const attr = (name) => {
+      const hit = attrs.match(new RegExp('\\b' + name + '=["\']([^"\']+)["\']', 'i'));
+      return hit ? decodeEntities(hit[1]) : '';
+    };
+    const imgIn = inner.match(/<img\b[^>]*>/i);
+    const imgAttr = (name) => {
+      if (!imgIn) return '';
+      const hit = imgIn[0].match(new RegExp('\\b' + name + '=["\']([^"\']+)["\']', 'i'));
+      return hit ? decodeEntities(hit[1]) : '';
+    };
+    const alts = [...before.matchAll(/alt=["']Poster for ([^"']*)["']/gi)];
+    const imgs = [...before.matchAll(/<img[^>]*src=["']([^"']+)["']/gi)];
+    let title = attr('title') || attr('aria-label')
+      || imgAttr('alt').replace(/^Poster for\s+/i, '')
+      || (alts.length ? decodeEntities(alts[alts.length - 1][1]) : '');
+    const poster = imgAttr('src') || imgAttr('data-src')
+      || (imgs.length ? imgs[imgs.length - 1][1] : null);
     if (!title) {
+      const innerHeading = (inner.match(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/i) || [])[1];
       const bh = [...before.matchAll(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi)];
       const ah = (after.match(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/i) || [])[1];
-      const h = bh.length ? bh[bh.length - 1][1] : ah;
+      const h = innerHeading || (bh.length ? bh[bh.length - 1][1] : ah);
       title = h ? decodeEntities(stripTags(h)) : '';
     }
+    if (!title) title = decodeEntities(stripTags(inner));
     const clean = (title || '').trim();
     const noEp = clean.replace(/\s*-?\s*حلقة\s*\d+$/, '').trim();
-    out.push({ id: type + ':' + slug, type, slug, title: (!noEp || /^شاهد/.test(noEp)) ? slug : noEp, poster });
+    const card = { id: type + ':' + slug, type, slug, title: (!noEp || /^شاهد/.test(noEp)) ? slug : noEp, poster };
+    const key = card.id;
+    const prev = byKey.get(key);
+    // The same work is linked several times per card; keep the richest copy so
+    // a bare poster link never overwrites the titled one (or vice versa).
+    const score = (c) => (c.title && c.title !== c.slug ? 2 : 0) + (c.poster ? 1 : 0);
+    if (!prev || score(card) > score(prev)) byKey.set(key, card);
   }
-  return out;
+  return [...byKey.values()];
 }
 
 // Full-library paginated catalog. The site's listing pages expose an AJAX JSON

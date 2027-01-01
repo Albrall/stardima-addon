@@ -602,6 +602,11 @@ function mergeSearch(site, q) {
     if (!cur) { out.set(x.id, x); continue; }
     if (x.contains) cur.contains = true;
     else if (x.fuzzy && !cur.contains) cur.fuzzy = true;
+    // Redesigned-site search cards can come back titled by their hash slug
+    // with no poster; the embedded index knows the real name/artwork.
+    if (!cur.title || cur.title === cur.slug || cur.title === x.slug) cur.title = x.title;
+    if (!cur.poster && x.poster) cur.poster = x.poster;
+    if (!cur.year && x.year) cur.year = x.year;
   }
   const nq = normTitle(q);
   const arr = [...out.values()];
@@ -2280,13 +2285,14 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
             url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}&cf=1`,
             behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
           });
-          if (!relayUrl) {
-            rows.push({
-              name: srv.name + marks + ' · فتح خارجي',
-              title: (t.label ? t.label + ' · ' : '') + 'صفحة Uqload الأصلية كخيار أخير',
-              externalUrl: realUrl || srv.embedUrl,
-            });
-          }
+          // Always keep the provider page as a last-resort viewing option,
+          // even when Relay is configured: if every proxied route fails on
+          // the client, the user can still open the episode externally.
+          rows.push({
+            name: srv.name + marks + ' · فتح خارجي',
+            title: (t.label ? t.label + ' · ' : '') + 'صفحة Uqload الأصلية كخيار أخير',
+            externalUrl: realUrl || srv.embedUrl,
+          });
           continue;
         }
         if (health === 'bad' && !isLulustream) { failed.push(srv); continue; }
@@ -2329,6 +2335,13 @@ document.getElementById('m').textContent='تم النسخ ✓';setTimeout(functi
           url: `${origin}${embedProxyPath(srv)}?u=${b64url(srv.embedUrl)}&n=${b64url(srv.name || '')}${separateRelayFallback ? '&cf=1' : ''}`,
           behaviorHints: { notWebReady: true, bingeGroup: bingeGroup(srv), filename: episodeFilename(srv) },
         });
+        if (realUrl || srv.embedUrl) {
+          rows.push({
+            name: baseName + ' · فتح خارجي',
+            title: baseTitle + ' · صفحة المصدر الأصلية كخيار أخير',
+            externalUrl: realUrl || srv.embedUrl,
+          });
+        }
         shownHere++;
       }
       // Every host failed the six-second probe. Playback retries five times with a
