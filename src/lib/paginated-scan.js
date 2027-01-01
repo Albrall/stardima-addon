@@ -55,6 +55,7 @@ async function scanListing({
   retryDelay = 500,
   pageDelay = 0,
   verifyBoundaries = true,
+  allowVariablePageSize = false,
   onProgress = () => {},
 } = {}) {
   if (!label || typeof fetchPage !== 'function' || typeof keyOf !== 'function') {
@@ -117,11 +118,27 @@ async function scanListing({
   await mapLimitFailFast(pending, async page => {
     const info = await load(page, first);
     if (lastPage > 1) {
-      if (page < lastPage && info.videos.length !== firstPageSize) {
-        throw new Error(`${label} page ${page}: page size changed from ${firstPageSize} to ${info.videos.length}`);
-      }
-      if (page === lastPage && (info.videos.length === 0 || info.videos.length > firstPageSize)) {
-        throw new Error(`${label} page ${page}: invalid last-page size ${info.videos.length}`);
+      if (allowVariablePageSize) {
+        // For listings with no known total whose page sizes legitimately vary
+        // (e.g. Inertia/HTML pages where card scraping de-duplicates or a
+        // featured row appears on one page only), exact page-size equality
+        // would fail a complete census. Completeness then rests on every
+        // page 1..last_page being fetched and non-empty, last_page staying
+        // stable, duplicate rows being fatal, and the boundary recheck.
+        // A silently truncated page cannot be detected by size alone here.
+        if (page < lastPage && info.videos.length === 0) {
+          throw new Error(`${label} page ${page}: empty page in multi-page listing`);
+        }
+        if (page === lastPage && info.videos.length === 0) {
+          throw new Error(`${label} page ${page}: invalid last-page size ${info.videos.length}`);
+        }
+      } else {
+        if (page < lastPage && info.videos.length !== firstPageSize) {
+          throw new Error(`${label} page ${page}: page size changed from ${firstPageSize} to ${info.videos.length}`);
+        }
+        if (page === lastPage && (info.videos.length === 0 || info.videos.length > firstPageSize)) {
+          throw new Error(`${label} page ${page}: invalid last-page size ${info.videos.length}`);
+        }
       }
     }
     pages[page - 1] = info.videos;
